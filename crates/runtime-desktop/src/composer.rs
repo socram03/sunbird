@@ -63,6 +63,183 @@ pub fn hide_gift(hide: bool) -> bool {
    true
 }
 
+/// Hooks the composer's `+` attach button click handler so single-clicking
+/// opens the native file picker directly while Shift+click or right-click opens
+/// the `+` menu.
+pub mod attach {
+   use std::{
+      ffi::c_void,
+      panic,
+      ptr,
+      sync::{
+         Mutex,
+         OnceLock,
+         PoisonError,
+         atomic::{
+            AtomicBool,
+            Ordering,
+         },
+      },
+   };
+
+   use phoenix_hook::image::Image;
+
+   use crate::{
+      gpui::{
+         RawDiv,
+         RcFnVtbl,
+      },
+      modal,
+      os::{
+         DesktopOs,
+         Os,
+      },
+   };
+
+   type AttachClickFn = unsafe extern "C" fn(usize, usize, usize, usize);
+
+   /// `gpui::MouseDownEvent::button` offset and `MouseButton::Right` value.
+   const BUTTON_OFFSET: usize = 0x10;
+   const BUTTON_RIGHT: u8 = 3;
+
+   static ORIG: OnceLock<AttachClickFn> = OnceLock::new();
+   static ENABLED: AtomicBool = AtomicBool::new(false);
+   static PENDING_MENU: AtomicBool = AtomicBool::new(false);
+   static HOLDERS: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+
+   static RIGHT_CLICK_VTBL: RcFnVtbl = RcFnVtbl {
+      drop_in_place: noop_drop as *const c_void,
+      size:          0,
+      align:         1,
+      call_once:     right_click_cb as *const c_void,
+      call_mut:      right_click_cb as *const c_void,
+      call:          right_click_cb as *const c_void,
+      extra:         ptr::null(),
+   };
+
+   const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
+
+   pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let target = match crate::located::ATTACH_CLICK.get(ix) {
+         Ok(target) => target,
+         Err(err) => {
+            log::warn!("composer attach click: {err}");
+            return;
+         },
+      };
+      // SAFETY: runs from `prepare` before Discord's threads start; the detour
+      // matches `(pane, click_count, window, cx)` verified by `attach_click`.
+      let Some(orig) = (unsafe {
+         crate::hook::<AttachClickFn>(
+            image,
+            target,
+            detour as *const () as usize,
+            "composer attach click",
+         )
+      }) else {
+         return;
+      };
+      let _ = ORIG.set(orig);
+      log::info!("composer attach click: hooked @ {target:#x}");
+   }
+
+   /// Attaches a right-click capture listener to the `+` button's `Div` so
+   /// right-clicking opens the attach menu while `BetterUploadButton` is enabled.
+   pub fn attach_right_click(div: &mut RawDiv) {
+      if ORIG.get().is_none() {
+         return;
+      }
+      modal::listen_mouse_down(div, ptr::dangling_mut::<u8>(), &RIGHT_CLICK_VTBL);
+   }
+
+   /// Opens the `+` attach menu on the GPUI thread after a right-click queued
+   /// it from [`right_click_cb`].
+   ///
+   /// # Safety
+   ///
+   /// Must run on GPUI's UI thread with live `(pane, window, cx)` pointers from
+   /// the chat bar's render after child borrows have been released.
+   pub unsafe fn drain_menu(pane: usize, window: usize, cx: usize) {
+      if !PENDING_MENU.swap(false, Ordering::AcqRel) {
+         return;
+      }
+      let Some(&orig) = ORIG.get() else {
+         return;
+      };
+      if pane == 0 || window == 0 || cx == 0 {
+         return;
+      }
+      // SAFETY: calls Discord's original click handler with `click_count = 1`,
+      // bypassing our `ENABLED` rewrite so the attach popover opens directly.
+      unsafe { orig(pane, 1, window, cx) };
+   }
+
+   unsafe fn right_click_cb(
+      _data: *const u8,
+      event: *mut u8,
+      phase: u8,
+      hitbox: *const c_void,
+      window: *const c_void,
+      app: *mut u8,
+   ) {
+      let _ = panic::catch_unwind(|| {
+         if phase != modal::PHASE_CAPTURE
+            || !ENABLED.load(Ordering::Acquire)
+            || event.is_null()
+            || !modal::hovered(hitbox, window)
+         {
+            return;
+         }
+         // SAFETY: GPUI hands mouse-down listeners a live `MouseDownEvent`.
+         let button = unsafe { event.add(BUTTON_OFFSET).read() };
+         if button != BUTTON_RIGHT {
+            return;
+         }
+         // SAFETY: `app` is the live `&mut App` GPUI handed this listener.
+         unsafe { modal::stop_propagation(app) };
+         PENDING_MENU.store(true, Ordering::Release);
+         super::buttons::invalidate_composers();
+      });
+   }
+
+   fn update_holders(mutate: impl FnOnce(&mut Vec<(u64, String)>)) {
+      let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+      mutate(&mut holders);
+      let active = !holders.is_empty();
+      drop(holders);
+      ENABLED.store(active, Ordering::Release);
+   }
+
+   pub fn hold(id: u64, plugin: String) {
+      update_holders(|holders| holders.push((id, plugin)));
+   }
+
+   pub fn release(id: u64) {
+      update_holders(|holders| holders.retain(|(held, _)| *held != id));
+   }
+
+   pub fn unload(plugin: &str) {
+      update_holders(|holders| holders.retain(|(_, owner)| owner != plugin));
+   }
+
+   unsafe extern "C" fn detour(pane: usize, click_count: usize, window: usize, cx: usize) {
+      let orig = *ORIG.wait();
+      let count = if ENABLED.load(Ordering::Acquire) {
+         if Os::tap_modifiers().shift {
+            1
+         } else if click_count == 1 {
+            2
+         } else {
+            click_count
+         }
+      } else {
+         click_count
+      };
+      // SAFETY: forwards the live pane, click count, window, and context.
+      unsafe { orig(pane, count, window, cx) };
+   }
+}
+
 /// DM sidebar rows `phoenix.ui.hide` takes by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
@@ -334,8 +511,10 @@ pub mod buttons {
    }
 
    type DivIdFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8, usize) -> *mut RawDiv;
+   type DivIdElemFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8) -> *mut RawDiv;
 
    static ORIG_ID: OnceLock<DivIdFn> = OnceLock::new();
+   static ORIG_ID_ELEM: OnceLock<DivIdElemFn> = OnceLock::new();
 
    thread_local! {
       /// Whether this thread is inside the chat bar's render.
@@ -381,6 +560,56 @@ pub mod buttons {
       } {
          let _ = ORIG_ID.set(orig);
       }
+      let elem_addr = crate::modal::DIV_ID_ELEMENT.load(Ordering::Acquire);
+      if elem_addr != 0
+         // SAFETY: runs from `prepare` before Discord's threads; `id_elem_detour`
+         // matches `Div::id<ElementId>(out, div, elem_id)` checked by `modal`.
+         && let Some(orig) = unsafe {
+            crate::hook_sret::<DivIdElemFn>(
+               image,
+               elem_addr,
+               id_elem_detour as *const () as usize,
+               "composer buttons: Div::id<ElementId> hook failed",
+            )
+         }
+      {
+         let _ = ORIG_ID_ELEM.set(orig);
+         log::info!("composer buttons: hooked Div::id<ElementId> @ {elem_addr:#x}");
+      }
+   }
+
+   unsafe extern "C" fn id_elem_detour(
+      out: *mut RawDiv,
+      div: *mut RawDiv,
+      elem_id: *const u8,
+   ) -> *mut RawDiv {
+      const ELEMENT_ID_NAME: u8 = 2;
+      let orig = *ORIG_ID_ELEM
+         .get()
+         .expect("the detour only runs once ORIG_ID_ELEM is set");
+      // Read the ElementId name before `orig` moves or drops `elem_id`.
+      let is_attach = if elem_id.is_null() {
+         false
+      } else {
+         // SAFETY: `elem_id` is a live `gpui::ElementId` passed by value/ref;
+         // variant 2 (`ElementId::Name`) stores its `SharedString` at offset 8.
+         unsafe {
+            elem_id.read() == ELEMENT_ID_NAME
+               && crate::gpui::SharedString::text_at(elem_id.add(8)).is_some_and(|(ptr, len)| {
+                  let bytes = std::slice::from_raw_parts(ptr, len);
+                  bytes == b"ta-attach" || bytes == b"attach"
+               })
+         }
+      };
+      // SAFETY: forwards `Div::id<ElementId>`'s own arguments.
+      let out = unsafe { orig(out, div, elem_id) };
+      if is_attach && !out.is_null() {
+         // SAFETY: `out` holds the live `+` button `Div` that `Div::id` just returned.
+         let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            super::attach::attach_right_click(unsafe { &mut *out });
+         }));
+      }
+      out
    }
 
    unsafe extern "C" fn id_detour(
@@ -415,6 +644,12 @@ pub mod buttons {
       #[cfg(any(x86_desktop, target_os = "macos"))]
       if in_box && id == b"autocomplete-listbox" {
          super::input::LIST_DRAWN.set(true);
+      }
+      if id == b"ta-attach" || id == b"attach" {
+         // SAFETY: `out` holds the live `+` button `Div` that `Div::id` just returned.
+         let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            super::attach::attach_right_click(unsafe { &mut *out });
+         }));
       }
       if in_bar && id == ANCHOR {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| join(out)));
@@ -721,14 +956,23 @@ pub mod buttons {
       let previous_field = super::input::FIELD_DRAWN.replace(false);
       #[cfg(any(x86_desktop, target_os = "macos"))]
       let previous_list = super::input::LIST_DRAWN.replace(false);
+      let args = [a0, a1, a2, a3, a4];
       #[cfg(any(x86_desktop, target_os = "macos"))]
       // SAFETY: these are the original arguments in the slots checked by view_notify.
       unsafe {
-         observe_app([a0, a1, a2, a3, a4]);
+         observe_app(args);
       }
       // SAFETY: forwards every argument to the render.
       let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
       IN_BAR.set(in_bar);
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      if let Some(slot) = crate::redraw::composer_window()
+         && let (Some(&window), Some(&cx)) = (args.get(slot), args.get(slot + 1))
+      {
+         // SAFETY: `orig` returned and released child borrows; `a0` (pane) and
+         // the located `(Window, Context)` slots stay live until this detour returns.
+         unsafe { super::attach::drain_menu(a0, window, cx) };
+      }
       #[cfg(any(x86_desktop, arm64_desktop))]
       if super::input::FIELD_DRAWN.replace(previous_field) && super::input::bar_draws_field() {
          // SAFETY: the render has released its child borrows. Its pane,

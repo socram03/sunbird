@@ -651,6 +651,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "composer attach click",
+      families: DESKTOP,
+      run:      |ix| composer::attach_click(ix).map(|at| format!("{at:#x}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "composer insertion",
       families: DESKTOP,
       run:      |ix| gpui::composer_input::locate(ix).map(|found| format!("{found:x?}")),

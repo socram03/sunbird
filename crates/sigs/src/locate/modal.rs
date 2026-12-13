@@ -67,6 +67,7 @@ pub struct Modal {
    pub modal_child_div:     usize,
    pub modal_footer_button: usize,
    pub div_id:              usize,
+   pub div_id_element:      Option<usize>,
    pub dismiss:             Dismiss,
    pub layout:              ModalLayout,
 }
@@ -167,6 +168,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
       ));
    }
    let div_id = div_id(ix)?;
+   let div_id_element = div_id_element(ix, div_id);
    Abi::sret(&[Ptr]).check(ix, "Modal::new", modal_new)?;
    Abi::sret(&[Ptr]).check(ix, "Modal::into_any", modal_into_any)?;
    Abi::sret(&[Ptr, Ptr]).check(ix, "Modal::child<Div>", modal_child_div)?;
@@ -182,6 +184,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
       modal_child_div,
       modal_footer_button,
       div_id,
+      div_id_element,
       dismiss: dismiss(ix, div)?,
       layout: ModalLayout {
          size,
@@ -570,6 +573,53 @@ fn div_id(ix: &Index<'_>) -> Found<usize> {
       return Err("Div::id element_id check failed".to_owned());
    }
    Ok(div_id)
+}
+
+/// `Div::id(out, div, element_id)` taking a pre-built `ElementId` pointer.
+///
+/// Shares `div.interactivity()` and `drop(ElementId)` with [`div_id`] while
+/// taking two pointer arguments and never materializing `SharedString::STATIC`.
+fn div_id_element(ix: &Index<'_>, str_div_id: usize) -> Option<usize> {
+   let func = ix.func(str_div_id).ok()?;
+   let calls = func.calls();
+   let (&interactivity, &drop_elem) = (calls.first()?, calls.get(1)?);
+   if interactivity == drop_elem {
+      return None;
+   }
+   let candidates: Vec<usize> = ix
+      .func(drop_elem)
+      .ok()?
+      .callers()
+      .into_iter()
+      .filter(|caller| {
+         if caller.start == str_div_id || caller.size() > 0x200 {
+            return false;
+         }
+         let c = caller.calls();
+         let has_pair = c
+            .iter()
+            .position(|&t| t == interactivity)
+            .zip(c.iter().position(|&t| t == drop_elem))
+            .is_some_and(|(a, b)| a < b);
+         if !has_pair {
+            return false;
+         }
+         let builds_static_str = caller.steps().iter().any(|step| {
+            matches!(
+               step.op,
+               Op::Imm { value: 0x18, .. }
+                  | Op::Store {
+                     size: 1,
+                     value: crate::index::Value::Imm(0x18),
+                     ..
+                  }
+            )
+         });
+         !builds_static_str && Abi::sret(&[Ptr, Ptr]).check(ix, "Div::id<ElementId>", caller.start).is_ok()
+      })
+      .map(|caller| caller.start)
+      .collect();
+   one("Div::id<ElementId>", &candidates).ok()
 }
 
 /// `Modal::subtitle`, the most called setter that checks an old

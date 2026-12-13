@@ -379,6 +379,8 @@ pub static AVATAR_VIEWER: Locator<AvatarViewer> =
    Locator::new("media_viewer::avatar_viewer", |ix| {
       media_viewer::avatar_viewer(ix)
    });
+pub static ATTACH_CLICK: Locator<usize> =
+   Locator::new("composer::attach_click", |ix| phoenix_sigs::locate::composer::attach_click(ix));
 pub static FAVORITE_MEDIA: Locator<FavoriteMedia> =
    Locator::new("favorite_media::favorite_media", |ix| {
       favorite_media::favorite_media(ix)
@@ -487,6 +489,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
       &WINDOW_FRAMES,
       &AVATAR_VIEWER,
+      &ATTACH_CLICK,
       &FAVORITE_MEDIA,
       #[cfg(x86_desktop)]
       &GIF_MENU,
