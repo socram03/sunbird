@@ -170,8 +170,9 @@ pub struct Line {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
    Line(Line),
-   /// A fenced code block, its language line taken off.
+   /// A fenced code block, with its optional language tag.
    Code {
+      lang:  Option<String>,
       text:  String,
       quote: bool,
    },
@@ -196,7 +197,7 @@ pub fn parse(text: &str) -> Markup {
    // `>>> ` quotes everything after it, code blocks included.
    let mut quoted = false;
    while !rest.is_empty() {
-      let Some((start, body, end)) = code_block(rest) else {
+      let Some((start, lang, body, end)) = code_block(rest) else {
          prose(rest, &mut quoted, &mut blocks);
          break;
       };
@@ -205,6 +206,7 @@ pub fn parse(text: &str) -> Markup {
          prose(before.strip_suffix('\n').unwrap_or(before), &mut quoted, &mut blocks);
       }
       blocks.push(Block::Code {
+         lang:  lang.map(str::to_owned),
          text:  body.to_owned(),
          quote: quoted,
       });
@@ -238,25 +240,27 @@ fn is_jumbo(blocks: &[Block]) -> bool {
    (1..=JUMBO_LIMIT).contains(&emojis)
 }
 
-/// The first fenced block in `text`: where it starts, its code without the
-/// language line, and where it ends.
-fn code_block(text: &str) -> Option<(usize, &str, usize)> {
+/// The first fenced block in `text`: where it starts, its optional language
+/// tag, its code without the language line, and where it ends.
+fn code_block(text: &str) -> Option<(usize, Option<&str>, &str, usize)> {
    let start = text.find("```")?;
    let inner = start + 3;
    let len = text[inner..].find("```")?;
    let mut body = &text[inner..inner + len];
+   let mut lang = None;
    if let Some((first, code)) = body.split_once('\n')
       && !first.is_empty()
       && first
          .bytes()
          .all(|b| b.is_ascii_alphanumeric() || b"_+-.#".contains(&b))
    {
+      lang = Some(first);
       body = code;
    }
    if body.trim().is_empty() {
       return None;
    }
-   Some((start, body.trim_matches('\n'), inner + len + 3))
+   Some((start, lang, body.trim_matches('\n'), inner + len + 3))
 }
 
 /// Text outside fenced blocks, line by line: quotes, headings and list markers
@@ -1596,6 +1600,7 @@ mod tests {
    fn code_blocks() {
       let markup = parse("before\n```rs\nlet x = *y*;\n```\nafter");
       assert_eq!(markup.blocks[1], Block::Code {
+         lang:  Some("rs".to_owned()),
          text:  "let x = *y*;".to_owned(),
          quote: false,
       });

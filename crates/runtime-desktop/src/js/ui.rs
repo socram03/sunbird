@@ -179,6 +179,11 @@ type MayLoad<'a> = &'a dyn Fn(&str) -> bool;
 /// For results drawn where images are not, which keep only their SVGs.
 const NO_IMAGES: MayLoad<'static> = &|_| false;
 
+/// Whether a render's card may open `url` on click.
+type MayLink<'a> = &'a dyn Fn(&str) -> bool;
+
+const NO_LINKS: MayLink<'static> = &|_| false;
+
 /// Whether an icon of `plugin` may draw the `http(s)` image at `uri`. GPUI
 /// hands any other string to Discord's asset loader, so those keep the SVG.
 fn web_image(ctx: &Ctx<'_>, plugin: &str, uri: &str) -> bool {
@@ -189,12 +194,34 @@ fn web_image(ctx: &Ctx<'_>, plugin: &str, uri: &str) -> bool {
    web && phoenix_runtime::js::image_allowed(ctx, plugin, uri)
 }
 
+/// Whether `plugin` may open `url` from a clickable card element.
+fn web_link(ctx: &Ctx<'_>, plugin: &str, url: &str) -> bool {
+   let ok_scheme = ["discord://", "https://", "http://"].iter().any(|scheme| {
+      url.get(..scheme.len())
+         .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+   });
+   ok_scheme
+      && phoenix_runtime::js::granted(ctx, plugin)
+         .is_some_and(|permissions| permissions.link(url))
+}
+
 /// What a render returned. Under message `message`, an object with `markup:
-/// true` has its text drawn as Discord markup.
+/// true` has its text drawn as Discord markup, and `card` / `cards` draw
+/// native GPUI message cards.
 fn parse_rendered(
    value: &Value<'_>,
    priority: i32,
    may_load: MayLoad<'_>,
+   message: Option<u64>,
+) -> Option<RenderedAccessory> {
+   parse_rendered_with_links(value, priority, may_load, NO_LINKS, message)
+}
+
+fn parse_rendered_with_links(
+   value: &Value<'_>,
+   priority: i32,
+   may_load: MayLoad<'_>,
+   may_link: MayLink<'_>,
    message: Option<u64>,
 ) -> Option<RenderedAccessory> {
    if value.is_null() || value.is_undefined() || value.as_bool() == Some(false) {
@@ -215,6 +242,7 @@ fn parse_rendered(
          side: Side::Start,
          header: false,
          markup: None,
+         cards: Vec::new(),
       });
    }
    if let Some(obj) = value.as_object() {
@@ -239,7 +267,15 @@ fn parse_rendered(
          .flatten()
          .map(to_argb);
       let icons = parse_icons(obj, may_load);
-      if text.is_empty() && tint.is_none() && text_color.is_none() && icons.is_empty() {
+      let cards = message.map_or_else(Vec::new, |mid| {
+         parse_cards(obj, may_load, may_link, mid)
+      });
+      if text.is_empty()
+         && tint.is_none()
+         && text_color.is_none()
+         && icons.is_empty()
+         && cards.is_empty()
+      {
          return None;
       }
       let markup = message
@@ -255,9 +291,149 @@ fn parse_rendered(
          side: Side::Start,
          header: false,
          markup,
+         cards,
       });
    }
    None
+}
+
+fn parse_cards(
+   obj: &Object<'_>,
+   may_load: MayLoad<'_>,
+   may_link: MayLink<'_>,
+   message_id: u64,
+) -> Vec<crate::gpui::MessageCard> {
+   const MAX_CARDS: usize = 4;
+   let mut out = Vec::new();
+   if let Ok(Some(card)) = obj.get::<_, Option<Object<'_>>>("card")
+      && let Some(parsed) = parse_card(&card, may_load, may_link, message_id)
+   {
+      out.push(parsed);
+   }
+   if let Ok(Some(list)) = obj.get::<_, Option<Array<'_>>>("cards") {
+      for card in list
+         .iter::<Object<'_>>()
+         .filter_map(Result::ok)
+         .take(MAX_CARDS.saturating_sub(out.len()))
+      {
+         if let Some(parsed) = parse_card(&card, may_load, may_link, message_id) {
+            out.push(parsed);
+         }
+      }
+   }
+   out
+}
+
+fn parse_card_images(obj: &Object<'_>, may_load: MayLoad<'_>) -> Vec<crate::gpui::CardImage> {
+   let Ok(Some(list)) = obj.get::<_, Option<Array<'_>>>("images") else {
+      return Vec::new();
+   };
+   list
+      .iter::<Object<'_>>()
+      .filter_map(Result::ok)
+      .take(4)
+      .filter_map(|item| {
+         let uri = item.get::<_, String>("uri").ok()?;
+         if !may_load(&uri) {
+            return None;
+         }
+         let dim = |key: &str| -> Option<u32> {
+            let raw = item.get::<_, Option<f64>>(key).ok().flatten()?;
+            if !raw.is_finite() || raw <= 0.0 {
+               return None;
+            }
+            #[expect(
+               clippy::cast_possible_truncation,
+               clippy::cast_sign_loss,
+               reason = "clamped to 1..=8192 before cast"
+            )]
+            Some(raw.clamp(1.0, 8192.0) as u32)
+         };
+         Some(crate::gpui::CardImage {
+            uri:    std::sync::Arc::from(uri),
+            width:  dim("width"),
+            height: dim("height"),
+         })
+      })
+      .collect()
+}
+
+fn parse_card(
+   obj: &Object<'_>,
+   may_load: MayLoad<'_>,
+   may_link: MayLink<'_>,
+   message_id: u64,
+) -> Option<crate::gpui::MessageCard> {
+   let str_opt = |key: &str| {
+      obj.get::<_, Option<String>>(key)
+         .ok()
+         .flatten()
+         .filter(|s| !s.is_empty())
+   };
+   let img_opt = |key: &str| -> Option<std::sync::Arc<str>> {
+      str_opt(key)
+         .filter(|uri| may_load(uri))
+         .map(std::sync::Arc::from)
+   };
+   let author = str_opt("author").unwrap_or_default();
+   let body_text = str_opt("body").unwrap_or_default();
+   let images = parse_card_images(obj, may_load);
+   let chips = obj
+      .get::<_, Option<Array<'_>>>("chips")
+      .ok()
+      .flatten()
+      .map(|list| {
+         list
+            .iter::<String>()
+            .filter_map(Result::ok)
+            .filter(|s| !s.is_empty())
+            .take(6)
+            .collect::<Vec<_>>()
+      })
+      .unwrap_or_default();
+   let footer = str_opt("footer");
+   if author.is_empty()
+      && body_text.is_empty()
+      && images.is_empty()
+      && chips.is_empty()
+      && footer.is_none()
+   {
+      return None;
+   }
+   let guild_id = str_opt("guildId").and_then(|s| s.parse::<u64>().ok());
+   let use_markup = obj.get::<_, Option<bool>>("markup").ok().flatten().unwrap_or(true);
+   let body_markup = if use_markup && !body_text.is_empty() {
+      crate::markup::prepare_in(&body_text, message_id, guild_id)
+   } else {
+      None
+   };
+   let jump_url = str_opt("jumpUrl")
+      .filter(|url| may_link(url))
+      .map(std::sync::Arc::from);
+   Some(crate::gpui::MessageCard {
+      header_server: str_opt("headerServer"),
+      header_channel: str_opt("headerChannel"),
+      header_icon_uri: img_opt("headerIconUri"),
+      author,
+      author_color: obj
+         .get::<_, Option<f64>>("authorColor")
+         .ok()
+         .flatten()
+         .map(to_argb),
+      avatar_uri: img_opt("avatarUri"),
+      role_icon_uri: img_opt("roleIconUri"),
+      tag: str_opt("tag"),
+      tag_icon_uri: img_opt("tagIconUri"),
+      badge: str_opt("badge"),
+      timestamp: str_opt("timestamp"),
+      body_markup,
+      body_text,
+      images,
+      chips,
+      footer,
+      footer_icon_uri: img_opt("footerIconUri"),
+      jump_url,
+   })
 }
 
 /// `icons: [{ svg | frames, frameMs, color, uri }]`, registered for drawing,
@@ -361,10 +537,19 @@ fn evaluate_accessories_in_ctx<'js>(
             {
                let mid = message_id;
                let prio = acc.priority;
+               let plugin = acc.plugin.clone();
                if let Ok(on_resolve) =
                   Function::new(ctx.clone(), move |ctx: Ctx<'js>, resolved: Value<'js>| {
+                     let may_load: MayLoad<'_> = &|uri| web_image(&ctx, &plugin, uri);
+                     let may_link: MayLink<'_> = &|url| web_link(&ctx, &plugin, url);
                      if accessories::is_current(mid, revision)
-                        && let Some(item) = parse_rendered(&resolved, prio, NO_IMAGES, Some(mid))
+                        && let Some(item) = parse_rendered_with_links(
+                           &resolved,
+                           prio,
+                           may_load,
+                           may_link,
+                           Some(mid),
+                        )
                      {
                         accessories::add_resolved(mid, item, revision, || {
                            evaluate_sync_only(&ctx, mid)
@@ -377,9 +562,15 @@ fn evaluate_accessories_in_ctx<'js>(
             }
          },
          Ok(val) => {
-            if let Some(rendered) =
-               parse_rendered(&val, acc.priority, NO_IMAGES, Some(message_id))
-            {
+            let may_load: MayLoad<'_> = &|uri| web_image(ctx, &acc.plugin, uri);
+            let may_link: MayLink<'_> = &|url| web_link(ctx, &acc.plugin, url);
+            if let Some(rendered) = parse_rendered_with_links(
+               &val,
+               acc.priority,
+               may_load,
+               may_link,
+               Some(message_id),
+            ) {
                out.push(rendered);
             }
          },
@@ -408,9 +599,17 @@ fn evaluate_sync_only<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAcces
    let _ = arg.set("currentUserId", Value::new_null(ctx.clone()));
 
    for acc in snapshot {
+      let may_load: MayLoad<'_> = &|uri| web_image(ctx, &acc.plugin, uri);
+      let may_link: MayLink<'_> = &|url| web_link(ctx, &acc.plugin, url);
       if let Ok(val) = acc.render.call::<_, Value<'_>>((arg.clone(),)).catch(ctx)
          && !val.is_promise()
-         && let Some(rendered) = parse_rendered(&val, acc.priority, NO_IMAGES, Some(message_id))
+         && let Some(rendered) = parse_rendered_with_links(
+            &val,
+            acc.priority,
+            may_load,
+            may_link,
+            Some(message_id),
+         )
          && !out.contains(&rendered)
       {
          out.push(rendered);
