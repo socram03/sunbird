@@ -62,6 +62,7 @@ use crate::{
       RenderedAccessory,
       Side,
    },
+   badges,
    call_idle::Timer,
    completions,
    composer,
@@ -2735,6 +2736,28 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          }
          Function::new(ctx.clone(), move || {
             completions::remove_favorites(id);
+         })
+      })?,
+   )?;
+   let quality_owner = plugin.to_owned();
+   ui.set(
+      "setLosslessMedia",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, mode: String| {
+         static NEXT_QUALITY_ID: AtomicU64 = AtomicU64::new(1);
+         let parsed = match mode.as_str() {
+            "lossless" => badges::MediaQuality::Lossless,
+            "original" => badges::MediaQuality::Original,
+            _ => {
+               return Err(Exception::throw_type(
+                  &ctx,
+                  "setLosslessMedia mode must be \"lossless\" or \"original\"",
+               ));
+            },
+         };
+         let id = NEXT_QUALITY_ID.fetch_add(1, Ordering::Relaxed);
+         badges::hold_media_quality(id, quality_owner.clone(), parsed);
+         Function::new(ctx.clone(), move || {
+            badges::release_media_quality(id);
          })
       })?,
    )?;

@@ -1804,6 +1804,10 @@ declare namespace Phoenix {
     /// `"<:pepe:123>"`) at the top of the `:` autocomplete popup until the returned function runs.
     /// Desktop only (x86-64 and arm64); no-op on mobile.
     setFavoriteEmojis?(names: string[]): Remover;
+    /// Rewrites `media.discordapp.net` still-image fetches inside Desktop Phoenix's media loader
+    /// to request `quality=lossless` (`"lossless"`) or original `cdn.discordapp.com` attachments
+    /// (`"original"`) until the returned function runs.
+    setLosslessMedia?(mode: "lossless" | "original"): Remover;
     /// Observes or intercepts any Phoenix view event (e.g. `"rowDoubleTap"`, `"press"`),
     /// filtered by event name in Rust. With `intercept: true`, return `false` to pass the event
     /// back to Phoenix; any other return consumes it.
