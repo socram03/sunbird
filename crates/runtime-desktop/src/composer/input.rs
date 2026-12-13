@@ -318,11 +318,19 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       unsafe { pane.add(input.editor).cast::<u64>().read_unaligned() },
       LIST_DRAWN.get(),
    );
+   let cx = ptr::with_exposed_provenance::<*mut c_void>(cx);
+   if crate::double_click::pane::has_pending() {
+      // SAFETY: the render has returned and released child leases; `window`
+      // and `app` remain live on GPUI's thread until the detour returns.
+      unsafe {
+         let app = cx.read().cast::<u8>();
+         crate::double_click::pane::drain(window.cast(), app);
+      }
+   }
    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
    if !pending.iter().any(|edit| edit.channel == channel as u64) {
       return;
    }
-   let cx = ptr::with_exposed_provenance::<*mut c_void>(cx);
    let edits: Vec<_> = pending
       .extract_if(.., |edit| edit.channel == channel as u64)
       .collect();

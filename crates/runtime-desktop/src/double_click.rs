@@ -185,9 +185,16 @@ pub mod pane {
          Mutex,
          OnceLock,
          PoisonError,
+         atomic::{
+            AtomicBool,
+            Ordering,
+         },
+         mpsc,
       },
+      time::Duration,
    };
 
+   use phoenix_runtime::UiRefusal;
    use phoenix_sigs::locate::chat::PaneCommands;
 
    /// `WeakEntity<ChatPaneView>`: its id, ref counts and type.
@@ -201,10 +208,84 @@ pub mod pane {
    type CommandFn =
       unsafe extern "C" fn(*const Handle, *const *mut u8, *const u64, *const c_void) -> usize;
 
+   struct Queued {
+      item:    &'static str,
+      message: u64,
+      done:    mpsc::Sender<bool>,
+   }
+
    static COMMANDS: OnceLock<PaneCommands> = OnceLock::new();
    /// The pane each drawn message's row belongs to.
    static PANES: LazyLock<Mutex<HashMap<u64, Handle>>> =
       LazyLock::new(|| Mutex::new(HashMap::new()));
+   static QUEUED: Mutex<Vec<Queued>> = Mutex::new(Vec::new());
+   static HAS_QUEUED: AtomicBool = AtomicBool::new(false);
+
+   pub fn has_pending() -> bool {
+      HAS_QUEUED.load(Ordering::Acquire)
+   }
+
+   /// Queues a `reply` or `edit` action on `message` to run on GPUI's thread
+   /// when the composer next draws, waiting up to one second for the outcome.
+   pub fn trigger(item: &'static str, message: u64) -> Result<(), UiRefusal> {
+      COMMANDS.get().ok_or(UiRefusal::NotFoundInThisBuild)?;
+      let known = PANES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .contains_key(&message);
+      if !known {
+         return Err(UiRefusal::Failed);
+      }
+      let (done, reply) = mpsc::channel();
+      QUEUED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .push(Queued {
+            item,
+            message,
+            done,
+         });
+      HAS_QUEUED.store(true, Ordering::Release);
+      crate::composer::buttons::invalidate_composers();
+      if let Ok(ran) = reply.recv_timeout(Duration::from_secs(1)) {
+         return if ran { Ok(()) } else { Err(UiRefusal::Failed) };
+      }
+      let mut queued = QUEUED.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(index) = queued
+         .iter()
+         .position(|entry| entry.message == message && entry.item == item)
+      {
+         queued.remove(index);
+         HAS_QUEUED.store(!queued.is_empty(), Ordering::Release);
+         return Err(UiRefusal::Failed);
+      }
+      drop(queued);
+      match reply.recv() {
+         Ok(true) => Ok(()),
+         _ => Err(UiRefusal::Failed),
+      }
+   }
+
+   /// Runs any actions queued by [`trigger`] on GPUI's thread.
+   ///
+   /// # Safety
+   ///
+   /// `window` and `app` must be live GPUI `Window` and `App` pointers on the
+   /// UI thread with no active child entity leases.
+   pub unsafe fn drain(window: *const c_void, app: *mut u8) {
+      if !HAS_QUEUED.load(Ordering::Acquire) {
+         return;
+      }
+      let actions = {
+         let mut queued = QUEUED.lock().unwrap_or_else(PoisonError::into_inner);
+         HAS_QUEUED.store(false, Ordering::Release);
+         std::mem::take(&mut *queued)
+      };
+      for action in actions {
+         let ran = run(action.item, action.message, window, app);
+         let _ = action.done.send(ran);
+      }
+   }
 
    pub fn install(ix: &crate::located::LazyIndex<'_>) {
       match crate::located::PANE_COMMANDS.get(ix) {
