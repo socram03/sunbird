@@ -56,6 +56,8 @@ pub mod gif_picker;
 #[cfg(desktop_locators)]
 pub mod header;
 #[cfg(desktop_locators)]
+pub mod highlight;
+#[cfg(desktop_locators)]
 pub mod hosted;
 #[cfg(desktop_locators)]
 pub mod http;
@@ -649,6 +651,16 @@ pub const LOCATORS: &[Locator] = &[
             || format!("{bar:#x}"),
             |emoji| format!("{bar:#x}, emoji button {emoji:#x}"),
          ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "code highlight",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = highlight::highlight_codeblock(ix)?;
+         hookable(ix, found)?;
+         Ok(format!("{found:#x}"))
       },
    },
    #[cfg(desktop_locators)]

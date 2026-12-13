@@ -1811,6 +1811,19 @@ declare namespace Phoenix {
     /// Makes left-clicking the composer's `+` button open the native file picker directly, while
     /// Shift+click opens the `+` menu, until the returned function runs. Desktop only.
     enableBetterUploadButton?(): Remover;
+    /// Overrides chat codeblock syntax highlighting with a 24-bit truecolor Shiki-style theme
+    /// palette until the returned function runs. Desktop only; no-op on mobile.
+    setCodeHighlightTheme?(
+      config:
+        | string
+        | {
+            theme?: string;
+            italicComments?: boolean;
+            boldKeywords?: boolean;
+            maxBytes?: number;
+            colors?: Record<string, string>;
+          },
+    ): Remover;
     /// Observes or intercepts any Phoenix view event (e.g. `"rowDoubleTap"`, `"press"`),
     /// filtered by event name in Rust. With `intercept: true`, return `false` to pass the event
     /// back to Phoenix; any other return consumes it.
