@@ -19,7 +19,15 @@ use std::{
    },
    slice,
    str,
-   sync::OnceLock,
+   sync::{
+      Mutex,
+      OnceLock,
+      PoisonError,
+      atomic::{
+         AtomicU8,
+         Ordering,
+      },
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -28,6 +36,113 @@ use phoenix_sigs::locate;
 use crate::gpui;
 
 const MARKER: &str = "/badge-icons/phx_u_";
+const MEDIA_PROXY: &str = "https://media.discordapp.net/";
+const CDN_ATTACHMENTS: &str = "https://cdn.discordapp.com/attachments/";
+const PROXY_ATTACHMENTS: &str = "https://media.discordapp.net/attachments/";
+
+/// Active image-quality rewrite mode for `libdiscord_media::fetch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MediaQuality {
+   Off      = 0,
+   Lossless = 1,
+   Original = 2,
+}
+
+static MEDIA_QUALITY: AtomicU8 = AtomicU8::new(0);
+static QUALITY_HOLDERS: Mutex<Vec<(u64, String, MediaQuality)>> = Mutex::new(Vec::new());
+
+fn update_media_quality(mutate: impl FnOnce(&mut Vec<(u64, String, MediaQuality)>)) {
+   let mut holders = QUALITY_HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+   mutate(&mut holders);
+   let effective = holders
+      .iter()
+      .map(|&(_, _, mode)| mode as u8)
+      .max()
+      .unwrap_or(0);
+   drop(holders);
+   MEDIA_QUALITY.store(effective, Ordering::Release);
+}
+
+pub fn hold_media_quality(id: u64, plugin: String, mode: MediaQuality) {
+   update_media_quality(|holders| holders.push((id, plugin, mode)));
+}
+
+pub fn release_media_quality(id: u64) {
+   update_media_quality(|holders| holders.retain(|(held, _, _)| *held != id));
+}
+
+pub fn unload_media_quality(plugin: &str) {
+   update_media_quality(|holders| holders.retain(|(_, owner, _)| owner != plugin));
+}
+
+fn is_still_image_url(url: &str) -> bool {
+   let without_query = url.split(['?', '#']).next().unwrap_or(url);
+   let Some((_, ext)) = without_query.rsplit_once('.') else {
+      return false;
+   };
+   ext.eq_ignore_ascii_case("png")
+      || ext.eq_ignore_ascii_case("jpg")
+      || ext.eq_ignore_ascii_case("jpeg")
+      || ext.eq_ignore_ascii_case("webp")
+      || ext.eq_ignore_ascii_case("avif")
+}
+
+fn rewrite_media_quality(url: &str, mode: MediaQuality) -> Option<String> {
+   if mode == MediaQuality::Off || !url.starts_with(MEDIA_PROXY) || !is_still_image_url(url) {
+      return None;
+   }
+   let (base, fragment) = url.split_once('#').map_or((url, ""), |(b, f)| (b, f));
+   let (path, query) = base.split_once('?').map_or((base, ""), |(p, q)| (p, q));
+
+   if mode == MediaQuality::Original && path.starts_with(PROXY_ATTACHMENTS) {
+      let rest = &path[PROXY_ATTACHMENTS.len()..];
+      // Keep Discord's signed attachment tokens (`ex`, `is`, `hm`) intact while
+      // dropping proxy resize/transcode parameters.
+      let kept: Vec<&str> = query
+         .split('&')
+         .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("");
+            !pair.is_empty() && !matches!(key, "width" | "height" | "format" | "quality")
+         })
+         .collect();
+      let mut out = format!("{CDN_ATTACHMENTS}{rest}");
+      if !kept.is_empty() {
+         out.push('?');
+         out.push_str(&kept.join("&"));
+      }
+      if !fragment.is_empty() {
+         out.push('#');
+         out.push_str(fragment);
+      }
+      return Some(out);
+   }
+
+   let mut pairs: Vec<String> = query
+      .split('&')
+      .filter(|pair| !pair.is_empty())
+      .map(ToOwned::to_owned)
+      .collect();
+   let mut found = false;
+   for pair in &mut pairs {
+      if pair.split('=').next() == Some("quality") {
+         if pair == "quality=lossless" {
+            return None;
+         }
+         "quality=lossless".clone_into(pair);
+         found = true;
+      }
+   }
+   if !found {
+      pairs.push("quality=lossless".to_owned());
+   }
+   let mut out = format!("{path}?{}", pairs.join("&"));
+   if !fragment.is_empty() {
+      out.push('#');
+      out.push_str(fragment);
+   }
+   Some(out)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -113,16 +228,21 @@ unsafe fn media_fetch_detour(
       .copied()
       .expect("media_fetch_detour only runs after install");
 
-   let rewritten = if !url_ptr.is_null() && url_len > MARKER.len() && url_len <= 8192 {
+   let quality_mode = match MEDIA_QUALITY.load(Ordering::Acquire) {
+      1 => MediaQuality::Lossless,
+      2 => MediaQuality::Original,
+      _ => MediaQuality::Off,
+   };
+   let rewritten = if !url_ptr.is_null() && url_len <= 8192 && url_len > 0 {
       panic::catch_unwind(AssertUnwindSafe(|| {
          // SAFETY: `url_ptr..url_ptr + url_len` is a valid `&str` passed by
          // `libdiscord_media`.
          let bytes = unsafe { slice::from_raw_parts(url_ptr, url_len) };
          let url = str::from_utf8(bytes).ok()?;
-         let decoded = unwrap_badge_url(url)?;
+         let next = unwrap_badge_url(url).or_else(|| rewrite_media_quality(url, quality_mode))?;
          // The returned future borrows `&str` across `.await` points, so intern
-         // it to `'static` lifetime (bounded by distinct badge URLs seen).
-         Some(gpui::intern_str(&decoded))
+         // it to `'static` lifetime (bounded by distinct URLs seen).
+         Some(gpui::intern_str(&next))
       }))
       .ok()
       .flatten()
@@ -180,6 +300,28 @@ mod tests {
       );
       assert_eq!(
          unwrap_badge_url("https://cdn.discordapp.com/badge-icons/normal.png"),
+         None
+      );
+   }
+
+   #[test]
+   fn rewrites_media_proxy_for_lossless_and_original_modes() {
+      let url = "https://media.discordapp.net/attachments/1/2/photo.png?ex=abc&is=def&hm=ghi&format=webp&width=600";
+      assert_eq!(
+         rewrite_media_quality(url, MediaQuality::Lossless).as_deref(),
+         Some(
+            "https://media.discordapp.net/attachments/1/2/photo.png?ex=abc&is=def&hm=ghi&format=webp&width=600&quality=lossless"
+         )
+      );
+      assert_eq!(
+         rewrite_media_quality(url, MediaQuality::Original).as_deref(),
+         Some("https://cdn.discordapp.com/attachments/1/2/photo.png?ex=abc&is=def&hm=ghi")
+      );
+      assert_eq!(
+         rewrite_media_quality(
+            "https://media.discordapp.net/attachments/1/2/anim.gif?ex=1",
+            MediaQuality::Lossless
+         ),
          None
       );
    }
