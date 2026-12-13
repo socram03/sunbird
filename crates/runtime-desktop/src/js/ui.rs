@@ -2761,6 +2761,18 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          })
       })?,
    )?;
+   let upload_owner = plugin.to_owned();
+   ui.set(
+      "enableBetterUploadButton",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+         static NEXT_UPLOAD_ID: AtomicU64 = AtomicU64::new(1);
+         let id = NEXT_UPLOAD_ID.fetch_add(1, Ordering::Relaxed);
+         composer::attach::hold(id, upload_owner.clone());
+         Function::new(ctx.clone(), move || {
+            composer::attach::release(id);
+         })
+      })?,
+   )?;
    let event_owner = plugin.to_owned();
    ui.set(
       "onEvent",

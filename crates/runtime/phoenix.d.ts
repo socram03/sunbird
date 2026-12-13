@@ -1808,6 +1808,9 @@ declare namespace Phoenix {
     /// to request `quality=lossless` (`"lossless"`) or original `cdn.discordapp.com` attachments
     /// (`"original"`) until the returned function runs.
     setLosslessMedia?(mode: "lossless" | "original"): Remover;
+    /// Makes left-clicking the composer's `+` button open the native file picker directly, while
+    /// Shift+click opens the `+` menu, until the returned function runs. Desktop only.
+    enableBetterUploadButton?(): Remover;
     /// Observes or intercepts any Phoenix view event (e.g. `"rowDoubleTap"`, `"press"`),
     /// filtered by event name in Rust. With `intercept: true`, return `false` to pass the event
     /// back to Phoenix; any other return consumes it.

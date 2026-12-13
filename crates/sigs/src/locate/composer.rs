@@ -3,6 +3,7 @@
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Isa,
       LITERAL_REACH,
@@ -155,6 +156,203 @@ pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
    )]
    let jump = 0x1400_0000 | (((delta >> 2) as u32) & 0x03FF_FFFF);
    CodePatch::at(ix, site, &jump.to_le_bytes())
+}
+
+/// The chat pane's `+` attach button click handler:
+/// `fn(pane, click_count, window, cx)`.
+///
+/// Clicking once opens the attach menu; double-clicking (`click_count == 2`)
+/// opens the native file picker directly. Located from the `+` button's
+/// `ta-attach` id in [`composer_buttons`] through its `on_click` closure
+/// vtables, and verified against the popover tag offset read by the attach
+/// menu switcher (`CHAT_ATTACH_UPLOAD_A_FILE` -> sole caller).
+pub fn attach_click(ix: &Index<'_>) -> Found<usize> {
+   const WINDOW: usize = 260;
+   const SMALL: usize = 0x300;
+   const DEPTH: usize = 6;
+   const VTABLE_CALL_ONCE: usize = 0x18;
+   const VTABLE_CALL_MUT: usize = 0x20;
+
+   let popover_tag = attach_popover_tag(ix)?;
+   let (bar, first_load) = attach_render(ix)?;
+   let bar_steps = bar.flat_steps();
+   let start_idx = bar_steps
+      .iter()
+      .position(|step| step.at == first_load)
+      .ok_or("ta-attach load not decoded in composer buttons")?;
+   // Win64 wraps on_click with a FnOnce adapter before the FnMut closure.
+   let call_slots: &[_] = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      &[VTABLE_CALL_ONCE, VTABLE_CALL_MUT]
+   } else {
+      &[VTABLE_CALL_MUT]
+   };
+
+   let mut queue = std::collections::VecDeque::new();
+   let mut seen = std::collections::BTreeSet::new();
+   for step in bar_steps
+      .iter()
+      .skip(start_idx)
+      .take(WINDOW)
+   {
+      if let Op::Call(callee) = step.op
+         && seen.insert(callee)
+      {
+         queue.push_back((callee, 0usize));
+      }
+   }
+
+   let mut matches = Vec::new();
+   while let Some((addr, depth)) = queue.pop_front() {
+      let Ok(func) = ix.func(addr) else {
+         continue;
+      };
+      let steps = func.flat_steps();
+      let checks_popover = steps.iter().any(|step| {
+         matches!(
+            step.op,
+            Op::Load {
+               offset,
+               size: 8,
+               ..
+            } | Op::CmpMem {
+               offset,
+               size: 4 | 8,
+               value: 2,
+               ..
+            } if offset == popover_tag
+         )
+      });
+      let cmp_twos = steps
+         .iter()
+         .filter(|step| matches!(step.op, Op::Cmp { value: 2, .. } | Op::CmpMem { value: 2, .. }))
+         .count();
+      if checks_popover && cmp_twos >= 2 {
+         matches.push(func.start);
+         continue;
+      }
+      if depth >= DEPTH || func.size() > SMALL {
+         continue;
+      }
+      for step in &steps {
+         match step.op {
+            Op::Call(target) => {
+               if seen.insert(target) {
+                  queue.push_back((target, depth + 1));
+               }
+            },
+            Op::Jump(target) if !(func.start..func.end).contains(&target) => {
+               if seen.insert(target) {
+                  queue.push_back((target, depth + 1));
+               }
+            },
+            Op::Addr { target, .. } => {
+               for &offset in call_slots {
+                  if let Some(slot) = target.checked_add(offset)
+                     && let Some(callee) = ix.image.read_usize(slot)
+                     && ix.function(callee).is_some_and(|f| f.start == callee)
+                     && seen.insert(callee)
+                  {
+                     queue.push_back((callee, depth + 1));
+                  }
+               }
+            },
+            _ => {},
+         }
+      }
+   }
+
+   one("composer attach click handler", &matches)
+}
+
+fn attach_render<'a>(ix: &'a Index<'a>) -> Found<(Func<'a>, usize)> {
+   let ta_attach: Vec<_> = ix
+      .text(b"ta-attach")
+      .into_iter()
+      .flat_map(|hit| ix.loads_of(hit..hit + 1))
+      .map(|(site, _)| site)
+      .collect();
+   let bar = ix.func(composer_buttons(ix)?)?;
+   let bar = if matches!(ix.isa, Isa::X86_64 { win64: true })
+      && !ta_attach.iter().any(|site| (bar.start..bar.end).contains(site))
+   {
+      // Win64 renders the attach component outside the gift-button wrapper.
+      ix.funcs(ta_attach.iter().copied()).one("composer attach component")?
+   } else {
+      bar
+   };
+   let first_load = ta_attach
+      .into_iter()
+      .filter(|site| (bar.start..bar.end).contains(site))
+      .min()
+      .ok_or("ta-attach load not found in composer buttons")?;
+   Ok((bar, first_load))
+}
+
+/// Reads the `ChatPaneView` popover-open tag offset (`== 2` when closed) from
+/// the attach menu's sole caller (`pane_menu.rs`).
+fn attach_popover_tag(ix: &Index<'_>) -> Found<isize> {
+   let upload_menu = ix
+      .funcs(
+         ix.text(b"CHAT_ATTACH_UPLOAD_A_FILE")
+            .into_iter()
+            .flat_map(|hit| ix.loads_of(hit..hit + 1))
+            .map(|(site, _)| site),
+      )
+      .and(&ix.funcs(
+         ix.text(b"upload-file")
+            .into_iter()
+            .flat_map(|hit| ix.loads_of(hit..hit + 1))
+            .map(|(site, _)| site),
+      ))
+      .one("attach upload menu")?;
+   let switcher = upload_menu
+      .callers()
+      .one("attach popover switcher")?;
+   let arg0 = ix.isa.arg(0).ok_or("no first argument register")?;
+   let steps = switcher.flat_steps();
+   let head_len = steps.len().min(48);
+   let head = &steps[..head_len];
+   if matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      // Win64 puts the return slot in rcx and compares the pane's dword tag in place.
+      let pane = ix.isa.arg(1).ok_or("no pane argument register")?;
+      let offsets: Vec<_> = head
+         .iter()
+         .filter_map(|step| match step.op {
+            Op::CmpMem {
+               base,
+               offset,
+               size: 4,
+               value: 2,
+            } if base == pane && offset > 0 => Some(offset),
+            _ => None,
+         })
+         .collect();
+      if !offsets.is_empty() {
+         return crate::only(offsets, "attach popover tag offset");
+      }
+   }
+   for (i, step) in head.iter().enumerate() {
+      let Op::Load {
+         reg: dst,
+         base,
+         offset,
+         size: 8,
+      } = step.op
+      else {
+         continue;
+      };
+      if base != arg0 || offset <= 0 {
+         continue;
+      }
+      let compared_two = head[i + 1..]
+         .iter()
+         .take(3)
+         .any(|next| matches!(next.op, Op::Cmp { reg, value: 2 } if reg == dst));
+      if compared_two {
+         return Ok(offset);
+      }
+   }
+   Err("attach popover tag offset not found".to_owned())
 }
 
 /// The `None` store, a zero stored to the stack, that ends just before the
