@@ -2697,6 +2697,32 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          add_shortcut(&ctx, &shortcut_owner, &options)
       })?,
    )?;
+   ui.set(
+      "insertComposer",
+      Function::new(ctx.clone(), |text: String| {
+         phoenix_runtime::platform()
+            .is_some_and(|platform| platform.insert_composer(&text).is_ok())
+      })?,
+   )?;
+   ui.set(
+      "triggerMessageAction",
+      Function::new(ctx.clone(), |ctx: Ctx<'js>, message_id: String, action: String| {
+         let item = match action.as_str() {
+            "reply" => "reply",
+            "edit" => "edit",
+            _ => {
+               return Err(Exception::throw_type(
+                  &ctx,
+                  "triggerMessageAction action must be \"reply\" or \"edit\"",
+               ));
+            },
+         };
+         let Ok(id) = message_id.parse::<u64>() else {
+            return Ok(false);
+         };
+         Ok(double_click::pane::trigger(item, id).is_ok())
+      })?,
+   )?;
    let event_owner = plugin.to_owned();
    ui.set(
       "onEvent",

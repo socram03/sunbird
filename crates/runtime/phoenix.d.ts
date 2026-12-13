@@ -1793,6 +1793,13 @@ declare namespace Phoenix {
       alt?: boolean;
       run(): void;
     }): Remover;
+    /// Inserts `text` into the active channel's message composer box. Returns `true` if the edit
+    /// landed, or `false` when no composer is active or the hook is unavailable on this build.
+    insertComposer?(text: string): boolean;
+    /// Triggers Discord's native `"reply"` or `"edit"` action on a rendered message row in the
+    /// active chat pane. Desktop only; returns `false` when the row is not drawn or the hook is
+    /// unavailable on this build.
+    triggerMessageAction?(messageId: string, action: "reply" | "edit"): boolean;
     /// Observes or intercepts any Phoenix view event (e.g. `"rowDoubleTap"`, `"press"`),
     /// filtered by event name in Rust. With `intercept: true`, return `false` to pass the event
     /// back to Phoenix; any other return consumes it.

@@ -251,7 +251,7 @@ pub mod buttons {
       }
    }
 
-   pub(super) fn invalidate_composers() {
+   pub fn invalidate_composers() {
       accessories::invalidate_discord_windows();
    }
 

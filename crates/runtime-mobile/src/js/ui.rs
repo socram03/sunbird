@@ -408,6 +408,17 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
       })?,
    )?;
    ui.set(
+      "insertComposer",
+      Function::new(ctx.clone(), |text: String| {
+         phoenix_runtime::platform()
+            .is_some_and(|platform| platform.insert_composer(&text).is_ok())
+      })?,
+   )?;
+   ui.set(
+      "triggerMessageAction",
+      Function::new(ctx.clone(), |_message_id: String, _action: String| false)?,
+   )?;
+   ui.set(
       "copy",
       Function::new(ctx.clone(), |text: String| {
          if let Err(err) = crate::picker::copy(&text) {
