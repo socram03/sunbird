@@ -205,6 +205,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       });
 
    ui::unload_user_panels(&registry, name);
+   crate::completions::unload_favorites(name);
    crate::views::remove(None, name);
 
    holds::forget(name);

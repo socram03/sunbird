@@ -492,7 +492,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &GIF_MENU,
       #[cfg(x86_desktop)]
       &GIF_ITEM,
-      #[cfg(x86_desktop)]
+      #[cfg(any(x86_desktop, arm64_desktop))]
       &AUTOCOMPLETE,
       &PENDING_COUNTS,
       &UNREAD_BADGE,

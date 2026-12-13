@@ -1800,6 +1800,10 @@ declare namespace Phoenix {
     /// active chat pane. Desktop only; returns `false` when the row is not drawn or the hook is
     /// unavailable on this build.
     triggerMessageAction?(messageId: string, action: "reply" | "edit"): boolean;
+    /// Prioritizes matching emoji names or insert strings (for example `"pepe"`, `":pepe:"`, or
+    /// `"<:pepe:123>"`) at the top of the `:` autocomplete popup until the returned function runs.
+    /// Desktop only (x86-64 and arm64); no-op on mobile.
+    setFavoriteEmojis?(names: string[]): Remover;
     /// Observes or intercepts any Phoenix view event (e.g. `"rowDoubleTap"`, `"press"`),
     /// filtered by event name in Rust. With `intercept: true`, return `false` to pass the event
     /// back to Phoenix; any other return consumes it.

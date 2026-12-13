@@ -1798,9 +1798,6 @@ pub const LOCATORS: &[Locator] = &[
       name:     "autocomplete",
       families: DESKTOP,
       run:      |ix| {
-         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
-            return Ok("x86-64 only".to_owned());
-         }
          let found = autocomplete::autocomplete(ix)?;
          hookable(ix, found.build)?;
          Ok(format!("{found:x?}"))

@@ -942,6 +942,50 @@ pub fn sret_callee_full(detour: usize) -> Vec<u8> {
    code
 }
 
+/// Code that calls an arm64 `x8`-sret function through the trampoline stored
+/// at `slot`, preserving `x0..=x7`, `x8`, `v0..=v7`, and four stack words
+/// (`[sp..sp+32]`), then calls `post_hook(out)` with the return slot.
+#[must_use]
+pub fn sret_post_stub(post_hook: usize, slot: usize) -> Vec<u8> {
+   let literal = |at: usize, pool: usize, index: usize, reg: u32| {
+      let words = u32::try_from(pool + index * 2 - at).unwrap_or(0);
+      0x5800_0000 | words << 5 | reg
+   };
+   let mut words = vec![
+      0xD101_03FF, // sub  sp, sp, #0x40
+      0xA902_7BFD, // stp  x29, x30, [sp, #0x20]
+      0x9100_83FD, // add  x29, sp, #0x20
+      0xF900_1BF3, // str  x19, [sp, #0x30]
+      mov(19, 8),  // mov  x19, x8
+      0xA944_2BE9, // ldp  x9, x10, [sp, #0x40]
+      0xA900_2BE9, // stp  x9, x10, [sp, #0x00]
+      0xA945_33EB, // ldp  x11, x12, [sp, #0x50]
+      0xA901_33EB, // stp  x11, x12, [sp, #0x10]
+      0,           // ldr  x16, slot
+      0xF940_0210, // ldr  x16, [x16]
+      0xD63F_0200, // blr  x16
+      mov(0, 19),  // mov  x0, x19
+      0,           // ldr  x16, post_hook
+      0xD63F_0200, // blr  x16
+      mov(0, 19),  // mov  x0, x19
+      0xF940_1BF3, // ldr  x19, [sp, #0x30]
+      0xA942_7BFD, // ldp  x29, x30, [sp, #0x20]
+      0x9101_03FF, // add  sp, sp, #0x40
+      0xD65F_03C0, // ret
+   ];
+   let pool = words.len();
+   words[9] = literal(9, pool, 0, 16);
+   words[13] = literal(13, pool, 1, 16);
+   let mut code = words
+      .iter()
+      .flat_map(|word| word.to_le_bytes())
+      .collect::<Vec<u8>>();
+   for word in [slot, post_hook] {
+      code.extend((word as u64).to_le_bytes());
+   }
+   code
+}
+
 /// The argument registers an [`observe_stub`] saves for its observer, as they
 /// were on entry.
 #[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
@@ -1086,6 +1130,69 @@ mod tests {
          u32::from_le_bytes(full[44..48].try_into().unwrap()),
          mov(0, 8)
       );
+   }
+
+   #[test]
+   fn sret_post_stub_reaches_slot_and_post_hook() {
+      let stub = sret_post_stub(0xDEAD_BEEF_CAFE, 0x1122_3344_5566);
+      assert_eq!(stub.len(), 96);
+      assert_eq!(&stub[80..88], 0x1122_3344_5566u64.to_le_bytes());
+      assert_eq!(&stub[88..96], 0xDEAD_BEEF_CAFEu64.to_le_bytes());
+      // ldr x16, #44 at offset 36 -> 36 + 44 = 80
+      assert_eq!(
+         u32::from_le_bytes(stub[36..40].try_into().unwrap()),
+         0x5800_0170
+      );
+      // ldr x16, #36 at offset 52 -> 52 + 36 = 88
+      assert_eq!(
+         u32::from_le_bytes(stub[52..56].try_into().unwrap()),
+         0x5800_0130
+      );
+   }
+
+   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+   #[test]
+   fn sret_post_stub_forwards_regs_and_stack_args_live() {
+      #[repr(C)]
+      struct Big {
+         words: [u64; 4],
+      }
+      type CallFn = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> Big;
+
+      extern "C" fn orig(
+         a0: u64,
+         a1: u64,
+         a2: u64,
+         a3: u64,
+         a4: u64,
+         a5: u64,
+         a6: u64,
+         a7: u64,
+         s0: u64,
+         s1: u64,
+         s2: u64,
+      ) -> Big {
+         Big {
+            words: [a0 + a1 + a2 + a3, a4 + a5 + a6 + a7, s0 + s1 + s2, 0],
+         }
+      }
+
+      extern "C" fn post(out: *mut u8) {
+         // SAFETY: `out` points at `Big` populated by `orig`.
+         unsafe {
+            let mut big = out.cast::<Big>().read_unaligned();
+            big.words[3] = big.words[0] + big.words[1] + big.words[2];
+            out.cast::<Big>().write_unaligned(big);
+         }
+      }
+
+      let mut slot = orig as *const () as usize;
+      let stub_bytes = sret_post_stub(post as *const () as usize, (&raw mut slot).addr());
+      let addr = crate::image::jit_copy(&stub_bytes).expect("jit copy");
+      // SAFETY: `addr` is executable arm64 code matching `CallFn`'s AAPCS64 sret ABI.
+      let wrapped: CallFn = unsafe { std::mem::transmute(addr) };
+      let res = wrapped(1, 2, 3, 4, 5, 6, 7, 8, 100, 200, 300);
+      assert_eq!(res.words, [10, 26, 600, 636]);
    }
 
    #[test]

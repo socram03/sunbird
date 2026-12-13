@@ -63,6 +63,7 @@ use crate::{
       Side,
    },
    call_idle::Timer,
+   completions,
    composer,
    context_menu::{
       self,
@@ -2721,6 +2722,20 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
             return Ok(false);
          };
          Ok(double_click::pane::trigger(item, id).is_ok())
+      })?,
+   )?;
+   let fav_owner = plugin.to_owned();
+   ui.set(
+      "setFavoriteEmojis",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, names: Vec<String>| {
+         static NEXT_FAVORITES_ID: AtomicU64 = AtomicU64::new(1);
+         let id = NEXT_FAVORITES_ID.fetch_add(1, Ordering::Relaxed);
+         if completions::add_favorites(id, fav_owner.clone(), names).is_err() {
+            return noop_handle(&ctx);
+         }
+         Function::new(ctx.clone(), move || {
+            completions::remove_favorites(id);
+         })
       })?,
    )?;
    let event_owner = plugin.to_owned();
