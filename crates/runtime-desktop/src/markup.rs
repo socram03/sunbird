@@ -41,11 +41,19 @@ pub struct Prepared {
 /// `text` parsed as markup under message `message_id`, with the names its
 /// mentions show in the message's server. `None` for empty text.
 pub fn prepare(text: &str, message_id: u64) -> Option<Arc<Prepared>> {
+   prepare_in(text, message_id, None)
+}
+
+/// `text` parsed as markup under message `message_id`, resolving mentions in
+/// `guild_id` when known (e.g. a quoted message's origin server) instead of
+/// the currently viewed channel's server.
+pub fn prepare_in(text: &str, message_id: u64, guild_id: Option<u64>) -> Option<Arc<Prepared>> {
    if text.trim().is_empty() {
       return None;
    }
    let markup = markup::parse(text);
-   let names = markup::names_for(&markup, message_id, live_guild(message_id));
+   let server = guild_id.map_or_else(|| live_guild(message_id), Server::In);
+   let names = markup::names_for(&markup, message_id, server);
    Some(Arc::new(Prepared { markup, names }))
 }
 
@@ -127,6 +135,8 @@ pub struct Palette {
    pub mention_fg:       [f32; 4],
    pub mention_bg:       [f32; 4],
    pub code_bg:          [f32; 4],
+   pub card_bg:          [f32; 4],
+   pub tag_bg:           [f32; 4],
    pub border:           [f32; 4],
    pub quote:            [f32; 4],
    pub spoiler_hidden:   [f32; 4],
@@ -153,13 +163,32 @@ pub fn palette() -> Palette {
    let text = color_to_hsla(base.text, None);
    let muted = color_to_hsla(base.text_muted, None);
    let accent = color_to_hsla(base.accent, None);
+   let code_bg = pick(&["background-code"], color_to_hsla(base.bg_code, None));
+   let card_bg = pick(
+      &[
+         "background-surface-higher",
+         "background-secondary",
+         "background-secondary-alt",
+      ],
+      code_bg,
+   );
+   let tag_bg = pick(
+      &[
+         "background-surface-highest",
+         "background-modifier-accent",
+         "background-tertiary",
+      ],
+      [text[0], text[1], text[2], 0.08],
+   );
    let palette = Palette {
       text,
       muted,
       link: pick(&["text-link"], accent),
       mention_fg: pick(&["mention-foreground"], text),
       mention_bg: pick(&["mention-background"], [accent[0], accent[1], accent[2], 0.3]),
-      code_bg: pick(&["background-code"], color_to_hsla(base.bg_code, None)),
+      code_bg,
+      card_bg,
+      tag_bg,
       border: color_to_hsla(base.border, None),
       quote: pick(&["border-strong", "border-normal"], [muted[0], muted[1], muted[2], 0.5]),
       spoiler_hidden: pick(&["spoiler-hidden-background"], color_to_hsla(base.bg_code, None)),

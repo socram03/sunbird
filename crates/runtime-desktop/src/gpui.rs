@@ -49,6 +49,7 @@ use phoenix_sigs::{
    },
 };
 
+mod card;
 mod catalog;
 mod chrome;
 mod general;
@@ -58,6 +59,11 @@ mod page;
 mod plugin_page;
 mod plugins;
 mod themes;
+
+pub use card::{
+   CardImage,
+   MessageCard,
+};
 
 use crate::sret_wrap;
 
@@ -2082,12 +2088,13 @@ pub struct Line {
 }
 
 /// Wraps a rendered message row `RawAnyElement` in place with native GPUI
-/// accessory lines underneath and an optional tinted left accent bar.
+/// accessory lines, message cards, and an optional tinted left accent bar.
 pub fn wrap_with_accessories(
    sret: *mut RawAnyElement,
    header: &[Piece],
    message: u64,
    lines: &[Line],
+   cards: &[MessageCard],
    tint: Option<u32>,
 ) -> bool {
    let muted = crate::mana_theme::color_to_hsla(
@@ -2125,7 +2132,7 @@ pub fn wrap_with_accessories(
       return false;
    }
 
-   if !header.is_empty() || !lines.is_empty() {
+   if !header.is_empty() || !lines.is_empty() || !cards.is_empty() {
       let mut acc_box = b.v_stack(2.0);
       // Indent accessories under the message text column, which starts
       // 4.5rem into the row: 72px at 100% zoom and 79px at 110%, as Discord's
@@ -2135,6 +2142,10 @@ pub fn wrap_with_accessories(
          s.length(right, gpui_rems(1.0));
          s.length(bottom, gpui_rems(0.25));
          s.length(left, gpui_rems(4.5));
+         if !cards.is_empty() {
+            s.length(s.at.size[0], W_FULL);
+            s.length(s.at.min_size[0], gpui_px(0.0));
+         }
       });
       if !header.is_empty() {
          acc_box = b.push_div(acc_box, inline_row(&b, header, 12.0));
@@ -2158,6 +2169,9 @@ pub fn wrap_with_accessories(
                acc_box = b.push_div(acc_box, line_div);
             }
          }
+      }
+      for item in cards {
+         acc_box = b.push_div(acc_box, card::draw(&b, item, message));
       }
       outer = b.push_div(outer, acc_box);
    }

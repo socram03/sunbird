@@ -8,9 +8,28 @@
 //! plain.
 
 use std::{
+   collections::{
+      HashMap,
+      hash_map::DefaultHasher,
+   },
    ffi::c_void,
+   hash::{
+      Hash,
+      Hasher,
+   },
    mem::MaybeUninit,
    ptr,
+   sync::{
+      Arc,
+      LazyLock,
+      Mutex,
+      OnceLock,
+      PoisonError,
+   },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_runtime::markup::{
@@ -26,13 +45,16 @@ use phoenix_runtime::markup::{
 use super::{
    Builder,
    CURSOR_POINTING_HAND,
+   POSITION_ABSOLUTE,
    RawAnyElement,
    RawDiv,
    RcFnVtbl,
    SharedString,
    Style,
+   W_FULL,
    argb_to_hsla,
    gpui_px,
+   svg_any,
 };
 use crate::markup::{
    Palette,
@@ -57,6 +79,84 @@ const JUMBO_PX: f32 = 48.0;
 /// Markup under a message, like an older version of it, is drawn this much
 /// smaller than the message itself so the two read apart.
 const UNDER: f32 = 0.875;
+
+/// Bounded store of code block bodies backing the copy button.
+const MAX_COPY_CODES: usize = 128;
+const COPIED_FLASH: Duration = Duration::from_millis(1500);
+
+const COPY_ICON_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"9\" y=\"9\" width=\"13\" height=\"13\" rx=\"2\" ry=\"2\"/><path d=\"M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1\"/></svg>";
+const CHECK_ICON_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polyline points=\"20 6 9 17 4 12\"/></svg>";
+
+static COPY_CODES: LazyLock<Mutex<HashMap<u64, Arc<str>>>> = LazyLock::new(Mutex::default);
+static COPIED_FLASH_STATE: LazyLock<Mutex<Option<(u64, Instant)>>> = LazyLock::new(Mutex::default);
+static COPY_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(copy_code_press as *const c_void);
+
+fn copy_icon_path() -> Option<&'static str> {
+   static PATH: OnceLock<Option<&'static str>> = OnceLock::new();
+   *PATH.get_or_init(|| crate::icons::register(COPY_ICON_SVG))
+}
+
+fn check_icon_path() -> Option<&'static str> {
+   static PATH: OnceLock<Option<&'static str>> = OnceLock::new();
+   *PATH.get_or_init(|| crate::icons::register(CHECK_ICON_SVG))
+}
+
+fn is_recently_copied(key: u64) -> bool {
+   COPIED_FLASH_STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .is_some_and(|(copied_key, at)| copied_key == key && at.elapsed() < COPIED_FLASH)
+}
+
+fn register_copy_code(code: &str) -> u64 {
+   let mut hasher = DefaultHasher::new();
+   code.hash(&mut hasher);
+   let key = hasher.finish() | 1;
+   let mut map = COPY_CODES.lock().unwrap_or_else(PoisonError::into_inner);
+   if map.len() >= MAX_COPY_CODES && !map.contains_key(&key) {
+      map.clear();
+   }
+   map.entry(key).or_insert_with(|| Arc::from(code));
+   key
+}
+
+/// Rust ABI matching GPUI's mouse-down listener slot (`gpui::element_press`).
+unsafe fn copy_code_press(
+   data: *const u8,
+   _event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
+         let key = data.addr() as u64;
+         let text = COPY_CODES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+         if let Some(text) = text {
+            match phoenix_ui_desktop::copy(&text) {
+               Ok(()) => {
+                  *COPIED_FLASH_STATE
+                     .lock()
+                     .unwrap_or_else(PoisonError::into_inner) = Some((key, Instant::now()));
+                  crate::accessories::redraw();
+                  let _ = std::thread::Builder::new()
+                     .name("sunbird-copy-reset".to_owned())
+                     .spawn(move || {
+                        std::thread::sleep(COPIED_FLASH);
+                        crate::accessories::redraw();
+                     });
+               },
+               Err(err) => log::warn!("desktop markup: failed to copy codeblock: {err}"),
+            }
+         }
+      }
+   });
+}
 
 /// How one run of text is drawn.
 #[derive(Clone, Copy)]
@@ -129,6 +229,7 @@ struct Painter<'a> {
    palette: Palette,
    message: u64,
    base:    [f32; 4],
+   scale:   f32,
 }
 
 /// `prepared` as a column of lines, its text in `color` (or Discord's muted
@@ -139,12 +240,31 @@ pub(super) fn draw(
    message: u64,
    color: Option<u32>,
 ) -> RawDiv {
+   draw_scaled(b, prepared, message, color, UNDER)
+}
+
+/// [`draw`] with a custom font scale (e.g. `0.9375` inside a message quote
+/// card) and optional explicit base color (`None` uses normal body text when
+/// `scale > UNDER`, muted otherwise).
+pub(super) fn draw_scaled(
+   b: &Builder,
+   prepared: &Prepared,
+   message: u64,
+   color: Option<u32>,
+   scale: f32,
+) -> RawDiv {
    let palette = crate::markup::palette();
+   let default_color = if scale > UNDER {
+      palette.text
+   } else {
+      palette.muted
+   };
    let painter = Painter {
       b,
       palette,
       message,
-      base: color.map_or(palette.muted, argb_to_hsla),
+      base: color.map_or(default_color, argb_to_hsla),
+      scale,
    };
    let mut column = b.v_stack(2.0);
    let mut quote: Option<RawDiv> = None;
@@ -152,7 +272,7 @@ pub(super) fn draw(
    for (at, block) in prepared.markup.blocks.iter().enumerate() {
       let (drawn, quoted) = match block {
          Block::Line(line) => (painter.line(prepared, line, at, jumbo), line.quote),
-         Block::Code { text, quote } => (painter.code_block(text), *quote),
+         Block::Code { lang, text, quote } => (painter.code_block(lang.as_deref(), text), *quote),
       };
       let Some(drawn) = drawn else {
          continue;
@@ -174,10 +294,9 @@ pub(super) fn draw(
 }
 
 impl Painter<'_> {
-   /// `px` of message-sized markup encoded at the size it is drawn under a
-   /// message.
+   /// `px` of message-sized markup encoded at this painter's scale.
    fn size(&self, px: f32) -> u64 {
-      (self.b.size)(px * UNDER)
+      (self.b.size)(px * self.scale)
    }
 
    fn quote_bar(&self) -> RawDiv {
@@ -191,26 +310,97 @@ impl Painter<'_> {
       bar
    }
 
-   fn code_block(&self, text: &str) -> Option<RawDiv> {
+   fn code_block(&self, lang: Option<&str>, text: &str) -> Option<RawDiv> {
       let b = self.b;
       let mut block = b.v_stack(0.0);
       let palette = self.palette;
+      let border = [palette.border[0], palette.border[1], palette.border[2], 0.32];
       b.style_div(&mut block, |s| {
          s.solid_background(palette.code_bg);
          s.lengths(&s.at.border_widths, gpui_px(1.0));
-         s.hsla(s.at.border_color, palette.border);
-         s.lengths(&s.at.corner_radii, gpui_px(4.0));
-         s.lengths(&s.at.padding, gpui_px(8.0));
+         s.hsla(s.at.border_color, border);
+         s.lengths(&s.at.corner_radii, gpui_px(6.0));
+         s.length(s.at.padding[0], gpui_px(10.0));
+         s.length(s.at.padding[1], gpui_px(32.0));
+         s.length(s.at.padding[2], gpui_px(10.0));
+         s.length(s.at.padding[3], gpui_px(12.0));
+         s.length(s.at.margin[0], gpui_px(4.0));
+         s.length(s.at.size[0], W_FULL);
+         s.length(s.at.min_size[0], gpui_px(0.0));
       });
       let look = Look {
-         px: 14.0,
-         line: 18.0,
+         px: 13.5,
+         line: 19.0,
          marks: Marks::CODE,
          ..Look::base(palette.text)
       };
-      for line in text.lines() {
-         let shown = if line.is_empty() { " " } else { line };
-         block = b.push_div(block, self.text(shown, &look, false)?);
+      if let Some(lang) = lang
+         && let Some(highlighted) = crate::highlight::highlight_lines(lang, text)
+      {
+         for spans in highlighted {
+            if spans.is_empty() {
+               block = b.push_div(block, self.text(" ", &look, false)?);
+               continue;
+            }
+            let mut row = b.raw_div();
+            b.style_div(&mut row, |s| {
+               s.set(s.at.display, 1);
+               s.set(s.at.flex_wrap, FLEX_WRAP);
+               s.set(s.at.align_items, ALIGN_CENTER);
+               s.length(s.at.size[0], W_FULL);
+               s.length(s.at.min_size[0], gpui_px(0.0));
+            });
+            for span in spans {
+               let argb = 0xFF00_0000
+                  | (u32::from(span.color.0) << 16)
+                  | (u32::from(span.color.1) << 8)
+                  | u32::from(span.color.2);
+               let mut token_look = Look {
+                  color: argb_to_hsla(argb),
+                  ..look
+               };
+               if span.bold {
+                  token_look.weight = Some(BOLD);
+               }
+               if span.italic {
+                  token_look.marks = token_look.marks.with(Marks::ITALIC);
+               }
+               if let Some(el) = self.text(span.text, &token_look, false) {
+                  row = b.push_div(row, el);
+               }
+            }
+            block = b.push_div(block, row);
+         }
+      } else {
+         for line in text.lines() {
+            let shown = if line.is_empty() { " " } else { line };
+            block = b.push_div(block, self.text(shown, &look, true)?);
+         }
+      }
+      let key = register_copy_code(text);
+      let copied = is_recently_copied(key);
+      let (icon_path, icon_color) = if copied {
+         (check_icon_path().or_else(copy_icon_path), b.theme.positive)
+      } else {
+         (copy_icon_path(), palette.muted)
+      };
+      if let Some(path) = icon_path
+         && let Some(mut icon) = svg_any(path, self.size(16.0), icon_color)
+      {
+         let mut btn = b.raw_div();
+         b.style_div(&mut btn, |s| {
+            s.set(s.at.position, POSITION_ABSOLUTE);
+            s.length(s.at.inset[0], gpui_px(8.0));
+            s.length(s.at.inset[1], gpui_px(8.0));
+            s.lengths(&s.at.padding, gpui_px(4.0));
+            s.lengths(&s.at.corner_radii, gpui_px(4.0));
+            s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+         });
+         if b.push_any(&mut btn, &mut icon) {
+            let data = ptr::with_exposed_provenance_mut::<u8>(usize::try_from(key).unwrap_or(1));
+            crate::modal::listen_mouse_down(&mut btn, data, &COPY_PRESS_VTBL);
+            block = b.push_div(block, btn);
+         }
       }
       Some(block)
    }

@@ -35,11 +35,14 @@ use crate::gpui::{
 };
 
 pub const DURATION: Duration = Duration::from_secs(5);
+/// Plain one-line toasts (`phoenix.ui.toast`) stay up briefly as a compact pill.
+pub const TOAST_DURATION: Duration = Duration::from_millis(2500);
 
 /// The newest banners shown at once. The others wait until one is closed.
 const MAX_SHOWN: usize = 3;
 /// Banners kept, shown or waiting: past it the oldest go.
 const MAX_KEPT: usize = 50;
+const COMPACT_WIDTH: f32 = 280.0;
 const WIDTH: f32 = 400.0;
 /// While a banner has three buttons, which don't fit in [`WIDTH`].
 const WIDE: f32 = 460.0;
@@ -105,18 +108,27 @@ impl NoticeAction {
 const ACTION_BITS: u32 = 8;
 
 impl Notice {
-   /// A title and body from `source`, gone after [`DURATION`].
+   /// A title and body from `source`, gone after [`TOAST_DURATION`] when plain
+   /// (no body) or [`DURATION`] when carrying a body.
    pub fn plain(source: &str, title: &str, body: Option<&str>) -> Self {
+      let has_body = body.is_some_and(|b| !b.is_empty());
       Self {
          source:    source.to_owned(),
          title:     title.to_owned(),
          body:      body.map(str::to_owned),
          accent:    None,
-         duration:  Some(DURATION),
+         duration:  Some(if has_body { DURATION } else { TOAST_DURATION }),
          pressable: false,
          picture:   None,
          actions:   Vec::new(),
       }
+   }
+
+   fn is_compact(&self) -> bool {
+      self.body.as_deref().is_none_or(str::is_empty)
+         && self.picture.is_none()
+         && !self.pressable
+         && self.actions.is_empty()
    }
 }
 
@@ -391,10 +403,65 @@ fn text(text: &str, argb: u32, font_px: f32) -> Option<RawDiv> {
    gpui::push_any(&mut div, &mut any).then_some(div)
 }
 
+/// One compact toast pill (no body, picture, or buttons).
+fn compact_toast(id: u64, notice: &Notice, left: Option<f32>) -> Option<RawDiv> {
+   const ALIGN_CENTER: u8 = 4;
+   let pal = crate::mana_theme::sunbird_palette();
+   let accent_hsla = notice.accent.map_or_else(
+      || crate::mana_theme::color_to_hsla(pal.accent, None),
+      argb_to_hsla,
+   );
+   let text_argb = crate::mana_theme::color_to_argb(pal.text);
+   let mut label = text(&notice.title, text_argb, 13.0)?;
+   gpui::style_div(&mut label, |s| {
+      s.length(s.at.min_size[0], gpui_px(0.0));
+      s.float(s.at.flex_shrink, 1.0);
+   });
+   let mut row = gpui::h_row(8.0, true)?;
+   gpui::style_div(&mut row, |s| s.set(s.at.align_items, ALIGN_CENTER));
+   row = gpui::push_div(row, label);
+   let muted = crate::mana_theme::color_to_argb(pal.text_muted);
+   let mut cross = text("\u{d7}", muted, 16.0)?;
+   gpui::style_div(&mut cross, |s| {
+      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(2.0));
+      s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+   });
+   if crate::modal::listen_mouse_down(&mut cross, id as *mut u8, &CLOSE_VTBL) {
+      row = gpui::push_div(row, cross);
+   }
+
+   let mut card = gpui::v_stack(6.0)?;
+   gpui::style_div(&mut card, |s| {
+      s.pad_xy(12.0, 8.0);
+      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.lengths(&s.at.border_widths, gpui_px(1.0));
+      s.hsla(
+         s.at.border_color,
+         crate::mana_theme::color_to_hsla(pal.border, Some(0.45)),
+      );
+      s.solid_background(surface());
+   });
+   card = gpui::push_div(card, row);
+   if let Some(left) = left {
+      let mut bar = gpui::raw_div()?;
+      gpui::style_div(&mut bar, |s| {
+         s.length(s.at.size[0], gpui::fraction(left));
+         s.length(s.at.size[1], gpui_px(2.0));
+         s.lengths(&s.at.corner_radii, gpui_px(1.0));
+         s.solid_background(accent_hsla);
+      });
+      card = gpui::push_div(card, bar);
+   }
+   Some(card)
+}
+
 /// One banner. Button IDs go by `slot`, so they stay a handful however many
 /// banners come and go.
 fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<RawDiv> {
    const ALIGN_START: u8 = 2;
+   if notice.is_compact() {
+      return compact_toast(id, notice, left);
+   }
    let pal = crate::mana_theme::sunbird_palette();
    let accent_hsla = notice.accent.map_or_else(
       || crate::mana_theme::color_to_hsla(pal.accent, None),
@@ -544,6 +611,8 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    }
    let width = if up.iter().any(|(_, notice, _)| notice.actions.len() > 2) {
       WIDE
+   } else if up.iter().all(|(_, notice, _)| notice.is_compact()) {
+      COMPACT_WIDTH
    } else {
       WIDTH
    };

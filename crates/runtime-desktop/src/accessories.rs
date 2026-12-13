@@ -119,6 +119,8 @@ pub struct RenderedAccessory {
    /// `text` as Discord markup with the names it shows, drawn in its place
    /// under a message.
    pub markup:     Option<Arc<crate::markup::Prepared>>,
+   /// Native GPUI message cards drawn under a message.
+   pub cards:      Vec<gpui::MessageCard>,
 }
 
 /// Where a channel decoration draws in its row.
@@ -147,6 +149,7 @@ impl RenderedAccessory {
          side,
          header: false,
          markup: None,
+         cards: Vec::new(),
       }
    }
 
@@ -920,24 +923,25 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64, render: RenderContext) {
    // icons included, under the content.
    let (header, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| item.header);
    let header = header.iter().map(RenderedAccessory::piece).collect::<Vec<_>>();
-   let lines = rest
-      .into_iter()
-      .filter(|item| !item.text.is_empty())
-      .map(|item| {
-         gpui::Line {
+   let mut lines = Vec::new();
+   let mut cards = Vec::new();
+   for item in rest {
+      if !item.text.is_empty() {
+         lines.push(gpui::Line {
             text:   item.text,
             color:  item.color,
             markup: item.markup,
-         }
-      })
-      .collect::<Vec<_>>();
-   if lines.is_empty() && header.is_empty() && tint.is_none() {
+         });
+      }
+      cards.extend(item.cards);
+   }
+   if lines.is_empty() && cards.is_empty() && header.is_empty() && tint.is_none() {
       return;
    }
 
    let _ = std::panic::catch_unwind(|| {
       gpui::with_app(render.app, || {
-         gpui::wrap_with_accessories(sret, &header, message_id, &lines, tint);
+         gpui::wrap_with_accessories(sret, &header, message_id, &lines, &cards, tint);
       });
    });
 }
@@ -1291,9 +1295,10 @@ mod arm64 {
       if valid {
          // SAFETY: the row's message stays alive while it renders.
          unsafe { crate::rows::rendering(message, id) };
-         // `x1` is the frame pointer x86 passes third; the next two are tried
-         // too since this ABI is untested.
-         crate::double_click::pane::note(id, &[a1, a2, a3]);
+         // `x1` is the frame pointer x86 passes third; also try the live stack
+         // pointer so arm64 callers whose `WeakEntity<ChatPaneView>` lives on
+         // the message list frame are discovered too.
+         crate::double_click::pane::note(id, &[a1, a2, a3, (&raw const id).addr()]);
       }
       let prev = RENDERING.with(|slot| slot.replace(if valid { id } else { 0 }));
       crate::headers::arm64::clear_last_name_node();

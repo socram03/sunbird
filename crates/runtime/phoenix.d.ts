@@ -1468,6 +1468,35 @@ declare namespace Phoenix {
   /// is Discord markup (mentions, emojis, `<t:...>` timestamps and markdown) drawn like a message
   /// in its server and channel, `color` the text markdown leaves alone; Desktop Phoenix draws it,
   /// and runtimes without it show the text as it is.
+  interface RenderedCardImage {
+    uri: string;
+    width?: number;
+    height?: number;
+  }
+
+  /// Native GPUI message-quote card rendered under a message row on Desktop Phoenix.
+  interface RenderedCard {
+    headerServer?: string;
+    headerChannel?: string;
+    headerIconUri?: string;
+    author: string;
+    authorColor?: number;
+    avatarUri?: string;
+    roleIconUri?: string;
+    tag?: string;
+    tagIconUri?: string;
+    badge?: string;
+    timestamp?: string;
+    body?: string;
+    markup?: boolean;
+    guildId?: string;
+    images?: RenderedCardImage[];
+    chips?: string[];
+    footer?: string;
+    footerIconUri?: string;
+    jumpUrl?: string;
+  }
+
   type Rendered =
     | string
     | {
@@ -1477,6 +1506,8 @@ declare namespace Phoenix {
         textColor?: number;
         icons?: RenderedIcon[];
         markup?: boolean;
+        card?: RenderedCard;
+        cards?: RenderedCard[];
       }
     | null
     | undefined
