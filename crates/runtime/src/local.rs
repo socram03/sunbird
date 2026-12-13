@@ -24,11 +24,11 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize)]
 struct Author<'a> {
-   id:            &'static str,
+   id:            &'a str,
    username:      &'a str,
    global_name:   &'a str,
    discriminator: &'static str,
-   avatar:        Option<()>,
+   avatar:        Option<&'a str>,
    bot:           bool,
    public_flags:  u32,
 }
@@ -65,10 +65,14 @@ struct Deleted<'a> {
 
 /// Who a local message shows as, and where.
 pub struct Options<'a> {
-   pub author:   &'a str,
-   pub guild_id: Option<&'a str>,
+   pub author:    &'a str,
+   pub author_id: Option<&'a str>,
+   pub username:  Option<&'a str>,
+   pub avatar:    Option<&'a str>,
+   pub bot:       bool,
+   pub guild_id:  Option<&'a str>,
    /// A JSON array of embed objects.
-   pub embeds:   &'a RawValue,
+   pub embeds:    &'a RawValue,
 }
 
 /// Shows `content` in `channel_id` as an ephemeral message from `author` and
@@ -102,12 +106,12 @@ pub fn add(channel_id: &str, content: &str, options: &Options<'_>) -> Option<Str
       timestamp: &timestamp,
       edited_timestamp: None,
       author: Author {
-         id:            "0",
-         username:      options.author,
+         id:            options.author_id.unwrap_or("0"),
+         username:      options.username.unwrap_or(options.author),
          global_name:   options.author,
          discriminator: "0000",
-         avatar:        None,
-         bot:           true,
+         avatar:        options.avatar,
+         bot:           options.bot,
          public_flags:  0,
       },
    };

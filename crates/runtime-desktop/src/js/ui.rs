@@ -2707,6 +2707,25 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
    ui.set(
+      "getActiveChannel",
+      Function::new(ctx.clone(), || {
+         phoenix_runtime::platform().and_then(|platform| platform.here().channel)
+      })?,
+   )?;
+   ui.set(
+      "getComposerText",
+      Function::new(ctx.clone(), || {
+         #[cfg(any(x86_desktop, arm64_desktop))]
+         {
+            composer::input::read_text()
+         }
+         #[cfg(not(any(x86_desktop, arm64_desktop)))]
+         {
+            Option::<String>::None
+         }
+      })?,
+   )?;
+   ui.set(
       "triggerMessageAction",
       Function::new(ctx.clone(), |ctx: Ctx<'js>, message_id: String, action: String| {
          let item = match action.as_str() {

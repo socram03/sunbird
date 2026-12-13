@@ -116,6 +116,8 @@ pub struct FieldLayout {
    pub app_entities:      usize,
    /// The `Weak` inside a `WeakEntity`, what `weak_drop` takes a pointer to.
    pub weak_ptr:          usize,
+   /// `Entity<RichTextState>` inside `FieldState`, read by `text_get`.
+   pub rich_text:         Option<usize>,
 }
 
 /// Where a field's placeholder `Option<SharedString>` lives.
@@ -253,6 +255,7 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
          pending_value: set_value.pending_value,
          app_entities,
          weak_ptr: single.weak_ptr,
+         rich_text: rich_text_offset(ix, text_get),
       },
    }
    .checked(ix)
@@ -606,6 +609,39 @@ fn pick_text_get(
          .collect::<Vec<_>>();
       only(read, "FieldState text_get set_value reads").map_err(|_| err)
    })
+}
+
+/// Offset of `Entity<RichTextState>` inside `FieldState`, read from `text_get`'s
+/// first load off `field` (`slot_arg(0)`) ahead of `EntityMap::get`.
+fn rich_text_offset(ix: &Index<'_>, func: usize) -> Option<usize> {
+   const HEAD: usize = 16;
+   let field = ix.isa.slot_arg(0)?;
+   let steps = ix.func(func).ok()?.flat_steps();
+   for step in &steps[..steps.len().min(HEAD)] {
+      match step.op {
+         Op::Load {
+            base,
+            offset,
+            size: 4 | 8,
+            ..
+         }
+         | Op::LoadPair {
+            base,
+            offset,
+            size: 4 | 8,
+            ..
+         } if base == field => {
+            if let Ok(off) = usize::try_from(offset)
+               && off < 0x200
+            {
+               return Some(off);
+            }
+         },
+         Op::Call(_) => break,
+         _ => {},
+      }
+   }
+   None
 }
 
 /// `(entities, EntityMap::get)` when `func` opens like `text_get(out, field,

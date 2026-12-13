@@ -56,6 +56,7 @@ static INPUT: OnceLock<ComposerInput> = OnceLock::new();
 static ORIG_FIELD: OnceLock<RenderFn> = OnceLock::new();
 static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
 static PENDING: Mutex<Vec<Edit>> = Mutex::new(Vec::new());
+static PENDING_READ: Mutex<Vec<ReadReq>> = Mutex::new(Vec::new());
 /// The channel whose message box the active window drew last, 0 before one
 /// is drawn. Linux and macOS read the store without its WAL, where the
 /// `selected` row lags until Phoenix checkpoints.
@@ -65,6 +66,10 @@ struct Edit {
    channel: u64,
    text:    Arc<String>,
    done:    mpsc::Sender<()>,
+}
+
+struct ReadReq {
+   done: mpsc::Sender<Option<String>>,
 }
 
 pub(super) fn install(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
@@ -174,6 +179,24 @@ pub fn queue(channel: u64, text: &str) {
 /// [`DRAWN`], once a message box was drawn.
 pub fn drawn_channel() -> Option<u64> {
    Some(DRAWN.load(Ordering::Relaxed)).filter(|&channel| channel != 0)
+}
+
+/// Reads the live text currently in the active channel's composer editor.
+pub fn read_text() -> Option<String> {
+   INPUT.get()?;
+   if UI_THREAD
+      .get()
+      .is_none_or(|id| *id == thread::current().id())
+   {
+      return None;
+   }
+   let (done, reply) = mpsc::channel();
+   PENDING_READ
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push(ReadReq { done });
+   super::buttons::invalidate_composers();
+   reply.recv_timeout(Duration::from_secs(1)).ok().flatten()
 }
 
 fn request(
@@ -319,12 +342,29 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       LIST_DRAWN.get(),
    );
    let cx = ptr::with_exposed_provenance::<*mut c_void>(cx);
+   crate::double_click::pane::note_active_cx(cx as usize);
    if crate::double_click::pane::has_pending() {
       // SAFETY: the render has returned and released child leases; `window`
       // and `app` remain live on GPUI's thread until the detour returns.
       unsafe {
          let app = cx.read().cast::<u8>();
          crate::double_click::pane::drain(window.cast(), app);
+      }
+   }
+   let reads = {
+      let mut pending = PENDING_READ.lock().unwrap_or_else(PoisonError::into_inner);
+      if pending.is_empty() {
+         Vec::new()
+      } else {
+         std::mem::take(&mut *pending)
+      }
+   };
+   if !reads.is_empty() {
+      // SAFETY: the render has returned and released child leases; `pane` owns
+      // its editor `Entity<RichTextState>` and `cx` holds `&mut App`.
+      let text = unsafe { crate::modal::read_rich_text(cx.read(), pane.add(input.editor)) };
+      for req in reads {
+         let _ = req.done.send(text.clone());
       }
    }
    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);

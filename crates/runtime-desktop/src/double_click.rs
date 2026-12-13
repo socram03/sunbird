@@ -218,11 +218,38 @@ pub mod pane {
    /// The pane each drawn message's row belongs to.
    static PANES: LazyLock<Mutex<HashMap<u64, Handle>>> =
       LazyLock::new(|| Mutex::new(HashMap::new()));
+   /// The active chat pane's handle captured from its composer `Context`.
+   static ACTIVE_PANE: Mutex<Option<Handle>> = Mutex::new(None);
    static QUEUED: Mutex<Vec<Queued>> = Mutex::new(Vec::new());
    static HAS_QUEUED: AtomicBool = AtomicBool::new(false);
 
    pub fn has_pending() -> bool {
       HAS_QUEUED.load(Ordering::Acquire)
+   }
+
+   /// Captures the active `ChatPaneView`'s `WeakEntity` handle directly from
+   /// its `Context<ChatPaneView>` during composer rendering.
+   pub fn note_active_cx(cx: usize) {
+      let Some(commands) = COMMANDS.get() else {
+         return;
+      };
+      if cx == 0 {
+         return;
+      }
+      let Some(bytes) = phoenix_hook::x86::read_memory(cx, 128) else {
+         return;
+      };
+      let Some(at) = bytes
+         .windows(16)
+         .position(|window| window == commands.pane_type)
+         .and_then(|pos| pos.checked_sub(TYPE_AT))
+      else {
+         return;
+      };
+      let Ok(handle) = Handle::try_from(&bytes[at..at + HANDLE]) else {
+         return;
+      };
+      *ACTIVE_PANE.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
    }
 
    /// Queues a `reply` or `edit` action on `message` to run on GPUI's thread
@@ -232,7 +259,11 @@ pub mod pane {
       let known = PANES
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
-         .contains_key(&message);
+         .contains_key(&message)
+         || ACTIVE_PANE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
       if !known {
          return Err(UiRefusal::Failed);
       }
@@ -349,6 +380,7 @@ pub mod pane {
          .unwrap_or_else(PoisonError::into_inner)
          .get(&message)
          .copied()
+         .or_else(|| *ACTIVE_PANE.lock().unwrap_or_else(PoisonError::into_inner))
       else {
          return false;
       };
