@@ -13,11 +13,14 @@ use iced_x86::{
    Register,
 };
 
+use phoenix_hook::arm64::Insn;
+
 use crate::{
    Found,
    index::{
       Func,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -40,6 +43,13 @@ use crate::{
 
 const STRING: usize = 3 * size_of::<u64>();
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EmojiFields {
+   pub disc:   u64,
+   pub first:  usize,
+   pub second: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Autocomplete {
    pub build:      usize,
@@ -54,6 +64,9 @@ pub struct Autocomplete {
    /// First words set to the absent niche, including a nested server avatar
    /// when present.
    pub absent:     Vec<usize>,
+   /// Emoji item discriminant and its two `String` field offsets (`name`/`insert`),
+   /// used to match and prioritize `:` emoji suggestions.
+   pub emoji:      Option<EmojiFields>,
 }
 
 fn ranges(size: usize, fields: &mut [(usize, usize)]) -> Found<()> {
@@ -98,17 +111,28 @@ fn copies_returned(ix: &Index<'_>, steps: &[Step], at: usize) -> bool {
          .any(|step| step.op == Op::Move { dst: ret, src: slot })
 }
 
-/// Both x64 builders take twelve integer-class words, including the return
-/// slot. The original slot is saved in the prologue and receives the final
-/// state copy.
+/// Locates the composer's autocomplete builder and item layout.
+///
+/// The x64 builders take twelve integer-class words including the return slot;
+/// arm64 takes eleven integer words plus the return slot in `x8`. The original
+/// slot is saved in the prologue and receives the final state copy.
 pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
    let func = builder(ix)?;
    let build = func.start;
-   if crate::locate::stack_arity(ix, &func) != Some(12) {
+   let expected_arity = match ix.isa {
+      Isa::Aarch64 => 11,
+      Isa::X86_64 { .. } => 12,
+      Isa::Thumb2 => return Err("autocomplete: unsupported ISA".into()),
+   };
+   if crate::locate::stack_arity(ix, &func) != Some(expected_arity) {
       return Err("autocomplete builder argument count changed".into());
    }
-   let first = ix.isa.arg(0).ok_or("no return slot")?;
-   let steps = seeded_steps(ix, func.flat_steps(), &[(first, 0)]);
+   let out_reg = match ix.isa {
+      Isa::Aarch64 => 8,
+      Isa::X86_64 { .. } => ix.isa.arg(0).ok_or("no return slot")?,
+      Isa::Thumb2 => return Err("autocomplete: unsupported ISA".into()),
+   };
+   let steps = seeded_steps(ix, func.flat_steps(), &[(out_reg, 0)]);
    let regs = regs_of(ix, &steps);
    let saved_out = steps
       .iter()
@@ -145,25 +169,7 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
          .collect(),
       "autocomplete return copy",
    )?;
-   let none = only(
-      steps
-         .iter()
-         .zip(&regs)
-         .filter_map(|(step, regs)| {
-            let Op::CmpMem {
-               base,
-               offset,
-               size: 4,
-               value,
-            } = step.op
-            else {
-               return None;
-            };
-            (regs[usize::from(base)] == Val::Stack(src.checked_sub(offset)?)).then_some(value)
-         })
-         .collect(),
-      "autocomplete empty discriminant",
-   )?;
+   let none = empty_discriminant(ix, &steps, &regs, src)?;
    let callees = func.calls().into_iter().collect::<BTreeSet<_>>();
    let (trigger, query, items, item_size) = only(
       callees
@@ -178,16 +184,8 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
       (query, STRING),
       (items, STRING),
    ])?;
-   let ItemDrop {
-      strings: [first, second],
-      absent,
-   } = item_drop(ix, build, item_size)?;
-   let rewrites = |at| rewrites_mention(ix, &steps, at);
-   let (label, insert) = match (rewrites(first), rewrites(second)) {
-      (false, true) => (first, second),
-      (true, false) => (second, first),
-      _ => return Err("autocomplete insert String is not the one a mention rewrites".into()),
-   };
+   let (label, insert, absent) = item_drop(ix, build, item_size, &steps)?;
+   let emoji = emoji_fields(ix, &steps, item_size);
    Ok(Autocomplete {
       build,
       state_size,
@@ -199,7 +197,69 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
       label,
       insert,
       absent,
+      emoji,
    })
+}
+
+fn empty_discriminant(
+   ix: &Index<'_>,
+   steps: &[Step],
+   regs: &[flow::Regs],
+   src: isize,
+) -> Found<u64> {
+   let values = match ix.isa {
+      Isa::X86_64 { .. } => {
+         steps
+            .iter()
+            .zip(regs)
+            .filter_map(|(step, regs)| {
+               let Op::CmpMem {
+                  base,
+                  offset,
+                  size: 4,
+                  value,
+               } = step.op
+               else {
+                  return None;
+               };
+               (regs[usize::from(base)] == Val::Stack(src.checked_sub(offset)?)).then_some(value)
+            })
+            .collect()
+      },
+      Isa::Aarch64 => {
+         steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, step)| {
+               let Op::Load {
+                  reg,
+                  base,
+                  offset,
+                  size: 4 | 8,
+               } = step.op
+               else {
+                  return None;
+               };
+               if regs[i][usize::from(base)] != Val::Stack(src.checked_sub(offset)?) {
+                  return None;
+               }
+               for next in steps.iter().skip(i + 1).take(6) {
+                  if let Op::Cmp { reg: cmp, value } = next.op
+                     && cmp == reg
+                  {
+                     return Some(value);
+                  }
+                  if next.writes & (1 << reg) != 0 || flow::calls(next) {
+                     return None;
+                  }
+               }
+               None
+            })
+            .collect()
+      },
+      Isa::Thumb2 => Vec::new(),
+   };
+   only(values, "autocomplete empty discriminant")
 }
 
 fn builder<'a>(ix: &'a Index<'a>) -> Found<Func<'a>> {
@@ -231,6 +291,9 @@ fn builder<'a>(ix: &'a Index<'a>) -> Found<Func<'a>> {
 /// the callee works both when the new items slice is in registers and when
 /// Win64 puts it on the stack.
 fn selection(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, usize)> {
+   if ix.isa == Isa::Aarch64 {
+      return selection_arm64(ix, func);
+   }
    let (prev, trigger) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
    let steps = seeded_steps(ix, func.head(48), &[(prev, 0)]);
    let regs = regs_of(ix, &steps);
@@ -304,8 +367,108 @@ fn selection(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, us
    None
 }
 
+fn selection_arm64(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, usize)> {
+   let (prev, trigger) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
+   let steps = seeded_steps(ix, func.flat_steps(), &[(prev, 0)]);
+   let head = steps.len().min(64);
+   let steps = &steps[..head];
+   let regs = regs_of(ix, steps);
+   let field = |i: usize, base: Reg, offset: isize| {
+      usize::try_from(arg_offset(regs[i][usize::from(base)])?.checked_add(offset)?).ok()
+   };
+   let mut trigger_field = None;
+   let mut query = None;
+   let mut loaded_from: [Option<usize>; 32] = [None; 32];
+   for (i, step) in steps.iter().enumerate().skip(1) {
+      match step.op {
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 4 | 8,
+         } => {
+            loaded_from[usize::from(reg)] = field(i, base, offset);
+         },
+         Op::LoadPair {
+            regs: [first, second],
+            base,
+            offset,
+            size: 8,
+         } => {
+            let base_off = field(i, base, offset);
+            loaded_from[usize::from(first)] = base_off;
+            loaded_from[usize::from(second)] = base_off.and_then(|at| at.checked_add(8));
+         },
+         _ => {
+            for r in 0..32u8 {
+               if step.writes & (1 << r) != 0 {
+                  loaded_from[usize::from(r)] = None;
+               }
+            }
+         },
+      }
+      if trigger_field.is_none()
+         && let Native::Arm64(Insn::CmpReg {
+            rn,
+            rm,
+            wide: false,
+         }) = step.native
+      {
+         if rm == trigger {
+            trigger_field = loaded_from[usize::from(rn)];
+         } else if rn == trigger {
+            trigger_field = loaded_from[usize::from(rm)];
+         }
+      } else if trigger_field.is_some()
+         && query.is_none()
+         && flow::calls(step)
+         && let Some(at) = field(i, prev, 0)
+         && at != 0
+      {
+         query = Some(at);
+      } else if query.is_some()
+         && let Native::Arm64(Insn::Other(word)) = step.native
+         && (word & 0x7FE0_FC00) == 0x1B00_7C00
+      {
+         // `mul xd, xn, xm` (`madd xd, xn, xm, xzr`).
+         let rn = ((word >> 5) & 0x1F) as usize;
+         let rm = ((word >> 16) & 0x1F) as usize;
+         let (len, stride) = match (loaded_from[rn], regs[i][rm], loaded_from[rm], regs[i][rn]) {
+            (Some(len), Val::Imm(stride), _, _) | (_, _, Some(len), Val::Imm(stride)) => {
+               (len, usize::try_from(stride).ok()?)
+            },
+            _ => continue,
+         };
+         let ptr = len.checked_sub(8)?;
+         let has_ptr = loaded_from.contains(&Some(ptr))
+            || steps[..i].iter().enumerate().any(|(j, prev_step)| {
+               match prev_step.op {
+                  Op::Load {
+                     base,
+                     offset,
+                     size: 8,
+                     ..
+                  }
+                  | Op::LoadPair {
+                     base,
+                     offset,
+                     size: 8,
+                     ..
+                  } => field(j, base, offset) == Some(ptr),
+                  _ => false,
+               }
+            });
+         if !has_ptr {
+            continue;
+         }
+         return Some((trigger_field?, query?, ptr.checked_sub(8)?, stride));
+      }
+   }
+   None
+}
+
 /// How deep [`item_drop`] looks below the builder for the item's drop glue.
-const DROP_DEPTH: usize = 4;
+const DROP_DEPTH: usize = 5;
 
 /// The item's owned fields, read off `drop_in_place::<AutocompleteItem>`,
 /// which the builder reaches when it replaces the previous items. Its body
@@ -325,7 +488,12 @@ struct ItemDrop {
    absent:  Vec<usize>,
 }
 
-fn item_drop(ix: &Index<'_>, build: usize, size: usize) -> Found<ItemDrop> {
+fn item_drop(
+   ix: &Index<'_>,
+   build: usize,
+   size: usize,
+   builder_steps: &[Step],
+) -> Found<(usize, usize, Vec<usize>)> {
    let mut seen = BTreeSet::new();
    let mut frontier = vec![build];
    let mut found = Vec::new();
@@ -341,11 +509,21 @@ fn item_drop(ix: &Index<'_>, build: usize, size: usize) -> Found<ItemDrop> {
       }
       frontier = next;
    }
-   found.dedup();
-   match <[ItemDrop; 1]>::try_from(found) {
-      Ok([drop]) => Ok(drop),
-      Err(found) => Err(format!("autocomplete item drops: {found:x?}")),
-   }
+   // Win64's builder also reaches drop glue for smaller intermediate items.
+   // The real suggestion's insert String is the one the mention arm rewrites.
+   let rewrites = |at| rewrites_mention(ix, builder_steps, at);
+   let matches = found.iter().filter_map(|drop| {
+      let [first, second] = drop.strings;
+      match (rewrites(first), rewrites(second)) {
+         (false, true) => Some((first, second, &drop.absent)),
+         (true, false) => Some((second, first, &drop.absent)),
+         _ => None,
+      }
+   });
+   let (label, insert, absent) =
+      only(matches.collect(), "autocomplete item drop matching the mention rewrite")
+         .map_err(|err| format!("{err}; item drops: {found:x?}"))?;
+   Ok((label, insert, absent.clone()))
 }
 
 /// `func` as an item drop, when every call it makes drops one field.
@@ -444,6 +622,60 @@ fn niche_at(ix: &Index<'_>, func: usize) -> Option<usize> {
    let field = ix.isa.arg(0)?;
    let steps = seeded_steps(ix, ix.func(func).ok()?.head(HEAD), &[(field, 0)]);
    let regs = regs_of(ix, &steps);
+   if ix.isa == Isa::Aarch64 {
+      let mut loaded: [Option<usize>; 32] = [None; 32];
+      for (i, step) in steps.iter().enumerate() {
+         match step.op {
+            Op::Load {
+               reg,
+               base,
+               offset,
+               size: 8,
+            } => {
+               loaded[usize::from(reg)] = arg_offset(regs[i][usize::from(base)])
+                  .and_then(|at| usize::try_from(at.checked_add(offset)?).ok());
+               continue;
+            },
+            Op::Cmp {
+               reg,
+               value: u64::MAX,
+            } => {
+               if let Some(at) = loaded[usize::from(reg)] {
+                  return Some(at);
+               }
+            },
+            _ => {},
+         }
+         match step.native {
+            Native::Arm64(Insn::Writeback {
+               rt,
+               rn,
+               imm,
+               load: true,
+            }) => {
+               let pre_index = ix
+                  .image
+                  .read(step.at, 4)
+                  .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                  .is_some_and(|b| (u32::from_le_bytes(b) & (1 << 11)) != 0);
+               let delta = if pre_index { imm } else { 0 };
+               loaded[usize::from(rt)] = arg_offset(regs[i][usize::from(rn)])
+                  .and_then(|at| usize::try_from(at.checked_add(delta)?).ok());
+            },
+            Native::Arm64(Insn::CmnImm {
+               rn,
+               imm: 1,
+               wide: true,
+            }) => {
+               if let Some(at) = loaded[usize::from(rn)] {
+                  return Some(at);
+               }
+            },
+            _ => {},
+         }
+      }
+      return None;
+   }
    steps.iter().zip(&regs).find_map(|(step, regs)| {
       match step.op {
          Op::CmpMem {
@@ -468,11 +700,11 @@ fn rewrites_mention(ix: &Index<'_>, steps: &[crate::index::Step], insert: usize)
       let Some(target) = tag_arm(ix, steps, je) else {
          return false;
       };
-      let Ok(start) = steps.binary_search_by_key(&target, |step| step.at) else {
+      let Some(start) = steps.iter().position(|step| step.at == target) else {
          return false;
       };
-      steps[start..].iter().take(36).enumerate().any(|(n, step)| {
-         let Some(reg) = insert_address(ix, step, insert) else {
+      steps[start..].iter().take(36).enumerate().any(|(n, _)| {
+         let Some(reg) = insert_address(ix, steps, start + n, insert) else {
             return false;
          };
          let mut arg = reg == first;
@@ -489,13 +721,41 @@ fn rewrites_mention(ix: &Index<'_>, steps: &[crate::index::Step], insert: usize)
    })
 }
 
-/// Where the `je` at `steps[je]` goes when the tag loaded just before it is 0
-/// or 1. Build 2498 folds the tags with `cmp tag, 1; adc tag, -1`; build
-/// 100825 with `sub tag, 1` and a `cmov` of zero on borrow, then `test`.
+/// Where the `je`/`cbz` at `steps[je]` goes when the tag loaded just before it
+/// is 0 or 1. Build 2498 folds the tags with `cmp tag, 1; adc tag, -1`; build
+/// 100825 with `sub tag, 1` and a `cmov`/`csel` of zero on borrow, then `test`
+/// or `cbz`.
 fn tag_arm(ix: &Index<'_>, steps: &[crate::index::Step], je: usize) -> Option<usize> {
    let Op::Branch(target) = steps[je].op else {
       return None;
    };
+   if ix.isa == Isa::Aarch64 {
+      let Native::Arm64(Insn::Cbz {
+         rt: folded,
+         nonzero: false,
+         ..
+      }) = steps[je].native
+      else {
+         return None;
+      };
+      let mut window = je.saturating_sub(4)..je;
+      let has_subs = window.any(|at| {
+         let Native::Arm64(Insn::Other(word)) = steps[at].native else {
+            return false;
+         };
+         // `subs xd, xn, #1` (`0xF100_0400` masked on opcode + imm12 + shift)
+         (word & 0xFFC0_0000) == 0xF100_0000
+            && ((word >> 10) & 0xFFF) == 1
+            && (word & 0x1F) as u8 == folded
+            && at > 0
+            && matches!(
+               steps[at - 1].native,
+               Native::Arm64(Insn::LoadReg { rt, size: 8, .. } | Insn::Load { rt, offset: 0, size: 8, .. })
+               if rt == ((word >> 5) & 0x1F) as u8
+            )
+      });
+      return has_subs.then_some(target);
+   }
    if !matches!(steps[je].native, Native::X86(Mnemonic::Je)) {
       return None;
    }
@@ -547,12 +807,37 @@ fn tag_arm(ix: &Index<'_>, steps: &[crate::index::Step], je: usize) -> Option<us
       .then_some(target)
 }
 
-/// The register `step` points at an item's insert String: `add reg, insert`
-/// after the item's address, or the `lea reg, [items + index + insert]` macOS
-/// x64 folds that into.
-fn insert_address(ix: &Index<'_>, step: &crate::index::Step, insert: usize) -> Option<Reg> {
+/// The register `steps[at]` points at an item's insert String: `add reg, base, insert`
+/// after the item's address (`items + index`), or the `lea reg, [items + index + insert]`
+/// macOS x64 folds that into.
+fn insert_address(
+   ix: &Index<'_>,
+   steps: &[crate::index::Step],
+   at: usize,
+   insert: usize,
+) -> Option<Reg> {
+   let step = &steps[at];
    if let Op::Offset { reg, base, offset } = step.op {
-      return (reg == base && usize::try_from(offset) == Ok(insert)).then_some(reg);
+      match ix.isa {
+         Isa::Aarch64 => {
+            if usize::try_from(offset) != Ok(insert) {
+               return None;
+            }
+            // Require `base` to be an item address (`add base, items, index`)
+            // rather than a field offset on an unrelated stack-loaded struct.
+            let is_item_ptr = steps[at.saturating_sub(4)..at].iter().any(|prev| {
+               matches!(
+                  prev.native,
+                  Native::Arm64(Insn::Other(word))
+                     if (word & 0xFFE0_FC00) == 0x8B00_0000 && (word & 0x1F) as Reg == base
+               )
+            });
+            return is_item_ptr.then_some(reg);
+         },
+         Isa::X86_64 { .. } | Isa::Thumb2 => {
+            return (reg == base && usize::try_from(offset) == Ok(insert)).then_some(reg);
+         },
+      }
    }
    if !matches!(step.native, Native::X86(Mnemonic::Lea)) {
       return None;
@@ -565,6 +850,77 @@ fn insert_address(ix: &Index<'_>, step: &crate::index::Step, insert: usize) -> O
       return None;
    }
    Reg::try_from(lea.op0_register().full_register().number()).ok()
+}
+
+/// Locates the Emoji item discriminant and its two `String` field offsets
+/// (`name`/`insert`) from the builder's item loop, where an Emoji item under
+/// trigger `:` clones one `String` into the other (`clone_from(item + a, item + b)`).
+fn emoji_fields(ix: &Index<'_>, steps: &[Step], item_size: usize) -> Option<EmojiFields> {
+   let (arg0, arg1) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
+   for je in 0..steps.len() {
+      if tag_arm(ix, steps, je).is_none() {
+         continue;
+      }
+      // Look right after the mention branch for `cmp folded, #k; b.eq/je target`.
+      for cmp_idx in (je + 1)..steps.len().min(je + 6) {
+         let Op::Cmp { value: folded, .. } = steps[cmp_idx].op else {
+            continue;
+         };
+         let Some(branch) = steps.get(cmp_idx + 1) else {
+            continue;
+         };
+         let Op::Branch(target) = branch.op else {
+            continue;
+         };
+         let Some(start) = steps.iter().position(|step| step.at == target) else {
+            continue;
+         };
+         // The target checks trigger == ':' (0x3a), then passes `(item + first, item + second)`.
+         let has_colon = steps[start..]
+            .iter()
+            .take(4)
+            .any(|step| matches!(step.op, Op::Cmp { value: 0x3a, .. } | Op::CmpMem { value: 0x3a, .. }));
+         if !has_colon {
+            continue;
+         }
+         let mut fields = [None; 32];
+         for step in steps[start..].iter().take(12) {
+            if flow::calls(step) {
+               if let (Some((b0, o0)), Some((b1, o1))) =
+                  (fields[usize::from(arg0)], fields[usize::from(arg1)])
+                  && b0 == b1
+                  && o0 != o1
+                  && o0 + STRING <= item_size
+                  && o1 + STRING <= item_size
+               {
+                  return Some(EmojiFields {
+                     disc:   folded + 1,
+                     first:  o0,
+                     second: o1,
+                  });
+               }
+               break;
+            }
+            let field = match step.op {
+               Op::Offset { reg, base, offset } => usize::try_from(offset)
+                  .ok()
+                  .filter(|&off| off > 0 && off + STRING <= item_size)
+                  .map(|off| (reg, (base, off))),
+               Op::Move { dst, src } => fields[usize::from(src)].map(|field| (dst, field)),
+               _ => None,
+            };
+            for (reg, known) in fields.iter_mut().enumerate() {
+               if step.writes & (1 << reg) != 0 {
+                  *known = None;
+               }
+            }
+            if let Some((reg, field)) = field {
+               fields[usize::from(reg)] = Some(field);
+            }
+         }
+      }
+   }
+   None
 }
 
 #[cfg(test)]

@@ -1415,6 +1415,43 @@ impl Image<'static> {
       unsafe { self.hook_through(addr, &crate::arm64::sret_callee_full(detour)) }
    }
 
+   /// Hooks an arm64 `x8`-sret function so it runs unchanged (preserving
+   /// `x0..=x7`, `x8`, `v0..=v7`, and four stack words) and then invokes
+   /// `post_hook(out: *mut u8)` on the populated return slot.
+   ///
+   /// # Safety
+   ///
+   /// `addr` starts an `x8`-sret function taking at most four stack words, and
+   /// `post_hook` is `unsafe extern "C" fn(*mut u8)`.
+   #[cfg(arm64_desktop)]
+   pub unsafe fn hook_sret_post_entry(
+      &self,
+      addr: usize,
+      post_hook: usize,
+   ) -> Result<usize, crate::Error> {
+      use std::sync::atomic::AtomicPtr;
+
+      use crate::Hook as _;
+
+      let slot = Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut())));
+      let stub = jit_copy(&crate::arm64::sret_post_stub(
+         post_hook,
+         std::ptr::from_ref(slot).addr(),
+      ))
+      .ok_or_else(|| {
+         crate::Error::Attach {
+            backend: "inline",
+            target:  addr,
+            message: "no memory for the sret post stub".to_owned(),
+         }
+      })?;
+      let (target, stub) = self.hook_targets(addr, stub)?;
+      // SAFETY: forwarded from the caller, and sunhook fills `slot` before the
+      // jump to the stub is written.
+      let hook = unsafe { crate::Inline::attach_into(target, stub, slot) }?;
+      Ok(hook.original().addr().get())
+   }
+
    /// Hooks `addr` with the sret callee thunk `entry` and returns its
    /// original behind an sret caller thunk.
    ///
