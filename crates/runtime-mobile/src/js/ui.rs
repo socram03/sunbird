@@ -206,9 +206,13 @@ pub fn context_object<'js>(ctx: &Ctx<'js>, context: &UiContext) -> rquickjs::Res
          let embeds = RawValue::from_string("[]".to_owned())
             .map_err(|err| Exception::throw_internal(&ctx, &err.to_string()))?;
          let options = local::Options {
-            author:   "Phoenix",
-            guild_id: None,
-            embeds:   &embeds,
+            author:    "Phoenix",
+            author_id: None,
+            username:  None,
+            avatar:    None,
+            bot:       true,
+            guild_id:  None,
+            embeds:    &embeds,
          };
          local::add(channel, &text, &options)
             .ok_or_else(|| Exception::throw_message(&ctx, "this build has no MESSAGE_CREATE"))
@@ -413,6 +417,16 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
          phoenix_runtime::platform()
             .is_some_and(|platform| platform.insert_composer(&text).is_ok())
       })?,
+   )?;
+   ui.set(
+      "getActiveChannel",
+      Function::new(ctx.clone(), || {
+         phoenix_runtime::platform().and_then(|platform| platform.here().channel)
+      })?,
+   )?;
+   ui.set(
+      "getComposerText",
+      Function::new(ctx.clone(), || Option::<String>::None)?,
    )?;
    ui.set(
       "triggerMessageAction",

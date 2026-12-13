@@ -1303,8 +1303,16 @@ declare namespace Phoenix {
   }
 
   interface LocalOptions {
-    /// Shown as the sender, "Phoenix" by default.
+    /// Shown as the sender's display name, "Phoenix" by default.
     author?: string;
+    /// Optional snowflake id for the sender (defaults to `"0"`).
+    authorId?: string;
+    /// Optional username for the sender (defaults to `author`).
+    username?: string;
+    /// Optional Discord avatar hash for `authorId`.
+    avatar?: string | null;
+    /// Whether to display the APP/BOT badge (defaults to `true`).
+    bot?: boolean;
     guildId?: string;
     embeds?: Embed[];
   }
@@ -1796,6 +1804,11 @@ declare namespace Phoenix {
     /// Inserts `text` into the active channel's message composer box. Returns `true` if the edit
     /// landed, or `false` when no composer is active or the hook is unavailable on this build.
     insertComposer?(text: string): boolean;
+    /// Returns the currently open channel's snowflake id, or `null` when none is selected.
+    getActiveChannel?(): string | null;
+    /// Returns the live text currently typed in the active channel's message composer box, or
+    /// `null` when unavailable on this build. Desktop only.
+    getComposerText?(): string | null;
     /// Triggers Discord's native `"reply"` or `"edit"` action on a rendered message row in the
     /// active chat pane. Desktop only; returns `false` when the row is not drawn or the hook is
     /// unavailable on this build.

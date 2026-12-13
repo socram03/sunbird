@@ -22,15 +22,19 @@ pub fn messages_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
           channel_id: String,
           content: String,
           options: rquickjs::function::Opt<Object<'js>>| {
-            let (author, guild_id, embeds) = match options.0 {
+            let (author, author_id, username, avatar, bot, guild_id, embeds) = match options.0 {
                Some(options) => {
                   (
                      options.get::<_, Option<String>>("author")?,
+                     options.get::<_, Option<String>>("authorId")?,
+                     options.get::<_, Option<String>>("username")?,
+                     options.get::<_, Option<String>>("avatar")?,
+                     options.get::<_, Option<bool>>("bot")?,
                      options.get::<_, Option<String>>("guildId")?,
                      options.get::<_, Option<Value<'js>>>("embeds")?,
                   )
                },
-               None => (None, None, None),
+               None => (None, None, None, None, None, None, None),
             };
             let embeds = match embeds {
                Some(embeds) => {
@@ -43,9 +47,13 @@ pub fn messages_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
             let embeds = RawValue::from_string(embeds.unwrap_or_else(|| "[]".to_owned()))
                .map_err(|err| Exception::throw_type(&ctx, &format!("embeds: {err}")))?;
             let options = local::Options {
-               author:   author.as_deref().unwrap_or("Phoenix"),
-               guild_id: guild_id.as_deref(),
-               embeds:   &embeds,
+               author:    author.as_deref().unwrap_or("Phoenix"),
+               author_id: author_id.as_deref(),
+               username:  username.as_deref(),
+               avatar:    avatar.as_deref(),
+               bot:       bot.unwrap_or(true),
+               guild_id:  guild_id.as_deref(),
+               embeds:    &embeds,
             };
             local::add(&channel_id, &content, &options)
                .ok_or_else(|| Exception::throw_message(&ctx, "this build has no MESSAGE_CREATE"))

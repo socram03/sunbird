@@ -1775,6 +1775,7 @@ fn run_action(action: ModalAction, app: *mut c_void) {
 
 /// `Div::id`'s address, for hooks on the ids Discord gives its own divs.
 pub static DIV_ID: AtomicUsize = AtomicUsize::new(0);
+pub static DIV_ID_ELEMENT: AtomicUsize = AtomicUsize::new(0);
 
 /// Opens a native GPUI modal for `phoenix.ui.openPage` and triggers a GPUI
 /// redraw immediately.
@@ -2260,6 +2261,9 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
       let modal_child_div = sret_wrap(found.modal_child_div)?;
       let modal_footer_button = sret_wrap(found.modal_footer_button)?;
       DIV_ID.store(found.div_id, Ordering::Release);
+      if let Some(elem_id) = found.div_id_element {
+         DIV_ID_ELEMENT.store(elem_id, Ordering::Release);
+      }
       let div_id = sret_wrap(found.div_id)?;
       // SAFETY: resolved and layout-verified against Discord.
       Ok(unsafe {
@@ -2732,6 +2736,42 @@ unsafe fn read_field_text(app: *mut c_void, entity: &RawEntity) -> Option<String
    // `release_shared_string` is called once and consumes it.
    unsafe { release_shared_string(tf, ss) };
 
+   Some(result)
+}
+
+/// Reads the live text of a GPUI `Entity<RichTextState>` (such as the chat
+/// composer's editor) by passing a stack buffer with its 16-byte entity handle
+/// at `FieldLayout::rich_text` to Discord's own `FieldState::text_get`.
+///
+/// # Safety
+///
+/// Must run on GPUI's UI thread with a live `app` and a live 16-byte
+/// `Entity<RichTextState>` at `editor`, while no mutable lease is held on that
+/// entity.
+pub unsafe fn read_rich_text(app: *mut c_void, editor: *const u8) -> Option<String> {
+   const BUF_LEN: usize = 0x200;
+   const ENTITY_LEN: usize = 16;
+   let tf = FIELD_SYM.get()?;
+   let offset = tf.layout.rich_text?;
+   if app.is_null() || editor.is_null() || offset + ENTITY_LEN > BUF_LEN {
+      return None;
+   }
+   let mut fake_field = [0u8; BUF_LEN];
+   // SAFETY: `editor` points to a live 16-byte `Entity<RichTextState>`, and
+   // `offset + ENTITY_LEN <= BUF_LEN` was checked above.
+   unsafe {
+      ptr::copy_nonoverlapping(editor, fake_field.as_mut_ptr().add(offset), ENTITY_LEN);
+   }
+   let mut ss = MaybeUninit::<SharedString>::uninit();
+   // SAFETY: `text_get` only reads the `EntityId` at `field + offset` and looks
+   // it up in `app`'s entity map without mutating or dropping `field`.
+   unsafe { (tf.text_get)(ss.as_mut_ptr(), fake_field.as_ptr().cast(), app) };
+   // SAFETY: `text_get` returned normally, so `ss` is initialized.
+   let ss = unsafe { ss.assume_init() };
+   // SAFETY: `ss` is a live `SharedString`; `decode_shared_string` copies bytes.
+   let result = unsafe { decode_shared_string(&ss) };
+   // SAFETY: consumes `ss` once.
+   unsafe { release_shared_string(tf, ss) };
    Some(result)
 }
 
