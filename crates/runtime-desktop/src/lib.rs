@@ -53,6 +53,7 @@ mod gpui_font;
 mod gpui_theme;
 mod headers;
 mod health;
+mod highlight;
 mod holds;
 mod icons;
 mod js;
@@ -521,6 +522,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("composer", || composer::install(&ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
    feature("composer_attach", || composer::attach::install(&image, &ix));
+   feature("code_highlight", || highlight::install(&image, &ix));
    feature("gif_picker", || gif_picker::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
    if X86_CODE {

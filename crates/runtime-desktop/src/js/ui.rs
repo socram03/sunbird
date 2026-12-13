@@ -2773,6 +2773,63 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          })
       })?,
    )?;
+   let highlight_owner = plugin.to_owned();
+   ui.set(
+      "setCodeHighlightTheme",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, raw: Value<'js>| {
+         static NEXT_HIGHLIGHT_ID: AtomicU64 = AtomicU64::new(1);
+         let mut config = crate::highlight::ThemeConfig::default();
+         if let Some(name) = raw.as_string().and_then(|s| s.to_string().ok()) {
+            let Some(palette) = crate::highlight::Palette::preset(&name) else {
+               return Err(Exception::throw_type(
+                  &ctx,
+                  &format!("unknown code highlight theme {name:?}"),
+               ));
+            };
+            config.palette = palette;
+         } else if let Some(obj) = raw.as_object() {
+            if let Ok(Some(name)) = obj.get::<_, Option<String>>("theme") {
+               let Some(palette) = crate::highlight::Palette::preset(&name) else {
+                  return Err(Exception::throw_type(
+                     &ctx,
+                     &format!("unknown code highlight theme {name:?}"),
+                  ));
+               };
+               config.palette = palette;
+            }
+            if let Ok(Some(italic)) = obj.get::<_, Option<bool>>("italicComments") {
+               config.italic_comments = italic;
+            }
+            if let Ok(Some(bold)) = obj.get::<_, Option<bool>>("boldKeywords") {
+               config.bold_keywords = bold;
+            }
+            if let Ok(Some(max_bytes)) = obj.get::<_, Option<usize>>("maxBytes") {
+               config.max_bytes = max_bytes;
+            }
+            if let Ok(Some(colors)) = obj.get::<_, Option<Object<'js>>>("colors") {
+               for entry in colors.props::<String, String>() {
+                  if let Ok((scope, hex)) = entry
+                     && let Some(rgb) = crate::highlight::Rgb::parse_hex(&hex)
+                  {
+                     config.palette.set_scope(&scope, rgb);
+                  }
+               }
+            }
+         } else {
+            return Err(Exception::throw_type(
+               &ctx,
+               "setCodeHighlightTheme expects a theme name or config object",
+            ));
+         }
+         let id = NEXT_HIGHLIGHT_ID.fetch_add(1, Ordering::Relaxed);
+         if !crate::highlight::hold(id, highlight_owner.clone(), config) {
+            return noop_handle(&ctx);
+         }
+         Function::new(ctx.clone(), move || {
+            crate::highlight::release(id);
+         })
+      })?,
+   )?;
    let event_owner = plugin.to_owned();
    ui.set(
       "onEvent",

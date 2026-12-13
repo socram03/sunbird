@@ -208,6 +208,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    crate::completions::unload_favorites(name);
    crate::badges::unload_media_quality(name);
    crate::composer::attach::unload(name);
+   crate::highlight::unload(name);
    crate::views::remove(None, name);
 
    holds::forget(name);
