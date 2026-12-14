@@ -104,10 +104,9 @@ mod windows {
    } else {
       "sunbird-windows-x86_64.exe"
    };
-   const SITE: &str = "https://assets.sunbird.tools";
-   /// The released launchers. Google Safe Browsing flagged the whole site for
-   /// serving them unsigned, so GitHub serves them until they are signed.
-   const RELEASES: &str = "https://github.com/sunbird-tools/sunbird/releases/latest/download";
+   const SITE: &str = "https://socram03.github.io/sunbird";
+   /// The released launchers for this fork.
+   const RELEASES: &str = "https://github.com/socram03/sunbird/releases/latest/download";
    const LOADER_ASSET: &str = if cfg!(target_arch = "aarch64") {
       "phoenix-windows-aarch64.dll"
    } else {

@@ -41,12 +41,14 @@ use crate::{
 /// This build's version, `<UTC commit date>-<short hash>` (`build.rs`).
 pub const VERSION: &str = env!("PHOENIX_VERSION");
 pub const SITE: &str = "https://sunbird.tools/";
-/// The stable channel's assets. Every channel's URL is built from this by
-/// [`Channel::assets`]; use [`assets`] for the running install's.
-pub const ASSETS: &str = "https://assets.sunbird.tools/";
-/// The released Windows launchers. Google Safe Browsing flagged the whole site
-/// for serving them unsigned, so GitHub serves them until they are signed.
-pub const RELEASES: &str = "https://github.com/sunbird-tools/sunbird/releases/latest/download/";
+/// The stable channel's assets (fork loader & launcher updates). Every
+/// channel's URL is built from this by [`Channel::assets`]; use [`assets`]
+/// for the running install's.
+pub const ASSETS: &str = "https://socram03.github.io/sunbird/";
+/// Upstream official plugin catalog and `.wasm`/`.js` plugin downloads.
+pub const UPSTREAM_ASSETS: &str = "https://assets.sunbird.tools/";
+/// The released Windows launchers for this fork.
+pub const RELEASES: &str = "https://github.com/socram03/sunbird/releases/latest/download/";
 /// The worker serves `web/discord.json` from main between site releases.
 /// Stable reads it until its archive holds a `discord.json`
 /// ([`discord_builds`]), and stable phones always do
@@ -371,6 +373,14 @@ impl Site {
          crate::fetch::get(&format!("{}version.json", assets())).map_err(|err| err.to_string())?;
       let mut site: Self =
          serde_json::from_slice(&body).map_err(|err| format!("version.json: {err}"))?;
+      if site.plugins.is_empty() && site.wasm_plugins.is_empty()
+         && let Ok(upstream_body) = crate::fetch::get(&format!("{UPSTREAM_ASSETS}version.json"))
+         && let Ok(upstream) = serde_json::from_slice::<Self>(&upstream_body)
+      {
+         site.plugins = upstream.plugins;
+         site.wasm_plugins = upstream.wasm_plugins;
+         site.plugin_versions = upstream.plugin_versions;
+      }
       site.registry = crate::plugin_registry::fetch();
       Ok(site)
    }
@@ -602,7 +612,7 @@ pub fn fetch_catalog() {
       *catalog = Catalog::Loading;
    }
    thread::spawn(|| {
-      let fetched = crate::fetch::get(&format!("{}plugins/index.json", assets()))
+      let fetched = crate::fetch::get(&format!("{UPSTREAM_ASSETS}plugins/index.json"))
          .map_err(|err| err.to_string())
          .and_then(|body| {
             serde_json::from_slice::<Vec<Listed>>(&body).map_err(|err| err.to_string())
@@ -644,8 +654,7 @@ pub fn install_listed(name: &str) -> Result<crate::installer::Installed, crate::
    }
    let format = item.map_or(Format::Js, |entry| entry.format);
    crate::install(&format!(
-      "{}plugins/{name}.{}",
-      assets(),
+      "{UPSTREAM_ASSETS}plugins/{name}.{}",
       format.extension()
    ))
 }
@@ -865,6 +874,11 @@ pub fn download_released(asset: &str, magic: &[u8], expected_crc: u32) -> Result
 
 fn fetch_asset(asset: &str) -> Result<Vec<u8>, String> {
    crate::fetch::get(&format!("{}plugins/{asset}", assets()))
+      .map_err(|err| format!("download {asset}: {err}"))
+}
+
+fn fetch_upstream_asset(asset: &str) -> Result<Vec<u8>, String> {
+   crate::fetch::get(&format!("{UPSTREAM_ASSETS}plugins/{asset}"))
       .map_err(|err| format!("download {asset}: {err}"))
 }
 
@@ -1251,7 +1265,7 @@ pub fn verify_loader(
 /// The site's `plugins/<name>.js`, checked against its CRC-32.
 pub fn download_plugin(name: &str, expected_crc: Option<u32>) -> Result<String, String> {
    let asset = format!("{name}.js");
-   let bytes = fetch_asset(&asset)?;
+   let bytes = fetch_upstream_asset(&asset)?;
    if let Some(expected) = expected_crc {
       check_crc(&asset, expected, &bytes)?;
    }
@@ -1262,7 +1276,9 @@ pub fn download_plugin(name: &str, expected_crc: Option<u32>) -> Result<String, 
 fn download_component(name: &str, expected_crc: Option<u32>) -> Result<Vec<u8>, String> {
    let asset = format!("{name}.wasm");
    let expected = expected_crc.ok_or_else(|| format!("{asset}: version.json lists no CRC-32"))?;
-   download_verified(&asset, crate::WASM_MAGIC, expected)
+   let bytes = fetch_upstream_asset(&asset)?;
+   verify_asset(&asset, crate::WASM_MAGIC, expected, &bytes)?;
+   Ok(bytes)
 }
 
 /// Where plugins for a loader not installed yet wait, with that loader's
@@ -1597,7 +1613,7 @@ mod tests {
       assert_eq!(Channel::Stable.assets(), ASSETS);
       assert_eq!(
          Channel::Prerelease.assets(),
-         "https://assets.sunbird.tools/prerelease/"
+         format!("{ASSETS}prerelease/")
       );
    }
 
@@ -1606,21 +1622,21 @@ mod tests {
       use crate::fetch::FetchError;
       assert_eq!(
          Channel::Stable.discord_builds(),
-         "https://assets.sunbird.tools/discord.json"
+         format!("{ASSETS}discord.json")
       );
       assert_eq!(
          Channel::Prerelease.discord_builds(),
-         "https://assets.sunbird.tools/prerelease/discord.json"
+         format!("{ASSETS}prerelease/discord.json")
       );
       assert_eq!(Channel::Stable.android_builds(), DISCORD_BUILDS);
       assert_eq!(
          Channel::Prerelease.android_builds(),
-         "https://assets.sunbird.tools/prerelease/discord.json"
+         format!("{ASSETS}prerelease/discord.json")
       );
       let asked = Mutex::new(Vec::new());
       // A site that answers `missing` with `status` and every other URL with
       // the URL itself.
-      let site = |missing: &'static str, status: i32| {
+      let site = |missing: String, status: i32| {
          let asked = &asked;
          move |url: &str| {
             asked.lock().unwrap().push(url.to_owned());
@@ -1641,23 +1657,21 @@ mod tests {
       for channel in Channel::ALL {
          let url = channel.discord_builds();
          assert_eq!(
-            discord_builds_with(channel, site("", 404)).unwrap(),
+            discord_builds_with(channel, site(String::new(), 404)).unwrap(),
             url.as_bytes()
          );
          assert_eq!(take(), [url]);
       }
       // Stable's archive from before it had one.
-      let stable_url: &'static str = "https://assets.sunbird.tools/discord.json";
       assert_eq!(
-         discord_builds_with(Channel::Stable, site(stable_url, 404)).unwrap(),
+         discord_builds_with(Channel::Stable, site(stable.clone(), 404)).unwrap(),
          DISCORD_BUILDS.as_bytes()
       );
       assert_eq!(take(), [stable.clone(), DISCORD_BUILDS.to_owned()]);
       // Only a missing copy falls back, and only on stable.
-      assert!(discord_builds_with(Channel::Stable, site(stable_url, 503)).is_err());
+      assert!(discord_builds_with(Channel::Stable, site(stable.clone(), 503)).is_err());
       assert_eq!(take(), [stable]);
-      let prerelease_url: &'static str = "https://assets.sunbird.tools/prerelease/discord.json";
-      assert!(discord_builds_with(Channel::Prerelease, site(prerelease_url, 404)).is_err());
+      assert!(discord_builds_with(Channel::Prerelease, site(prerelease.clone(), 404)).is_err());
       assert_eq!(take(), [prerelease]);
    }
 
