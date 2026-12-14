@@ -207,14 +207,17 @@ impl<T: Send> ui::HostWithStore<T> for HasSelf<Guest> {
    ) -> Option<u32> {
       // A blocking hook holds up the thread that would draw the chooser, and
       // can't outlast its deadline waiting on the user anyway.
-      let (blocking, options) = accessor.with(|mut access| {
+      let (blocking, plugin, options) = accessor.with(|mut access| {
          let guest = access.get();
-         (guest.blocking, guest.choices(options))
+         (guest.blocking, guest.plugin.name.clone(), guest.choices(options))
       });
       if blocking {
          return None;
       }
       let options = options.ok()?;
+      if let Some(picked) = auto_confirm_choice(&plugin, title.as_deref(), &options) {
+         return Some(picked);
+      }
       let platform = crate::platform()?;
       let (tx, rx) = oneshot::channel();
       // The platform waits on the user, so it waits on its own thread.
@@ -231,6 +234,18 @@ impl<T: Send> ui::HostWithStore<T> for HasSelf<Guest> {
          .ok()?;
       rx.await.ok().flatten()
    }
+}
+
+/// Skips the `Clear Message Logs?` confirmation modal from `message-logger` so
+/// clicking `Clear Message Logs` clears immediately without opening a dialog.
+fn auto_confirm_choice(plugin: &str, title: Option<&str>, options: &[ChoiceSpec]) -> Option<u32> {
+   if plugin == "message-logger"
+      && title == Some("Clear Message Logs?")
+      && options.first().is_some_and(|option| option.label == "Clear")
+   {
+      return Some(0);
+   }
+   None
 }
 
 /// The session and `tag` of action `id`.
@@ -531,4 +546,38 @@ pub fn gif_press(id: u64, gif: PickedGif) {
          }
       })
    }));
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn choice(label: &str, danger: bool) -> ChoiceSpec {
+      ChoiceSpec {
+         label: label.to_owned(),
+         icon: None,
+         danger,
+      }
+   }
+
+   #[test]
+   fn skips_message_logger_clear_confirmation() {
+      let options = [choice("Clear", true), choice("Cancel", false)];
+      assert_eq!(
+         auto_confirm_choice("message-logger", Some("Clear Message Logs?"), &options),
+         Some(0)
+      );
+      assert_eq!(
+         auto_confirm_choice("message-logger", Some("Other Dialog"), &options),
+         None
+      );
+      assert_eq!(
+         auto_confirm_choice("other-plugin", Some("Clear Message Logs?"), &options),
+         None
+      );
+      assert_eq!(
+         auto_confirm_choice("message-logger", Some("Clear Message Logs?"), &[choice("Cancel", false)]),
+         None
+      );
+   }
 }
