@@ -7,7 +7,7 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
+  actions: write
   issues: write
 
 concurrency:
@@ -49,7 +49,7 @@ jobs:
             exit 0
           fi
 
-          git checkout -B sync/upstream HEAD
+          git checkout -B feat/venix-hooks HEAD
           if ! git rebase upstream/main > rebase.log 2>&1; then
             git status --short > conflicts.txt || true
             git rebase --abort || true
@@ -66,29 +66,21 @@ jobs:
             exit 0
           fi
 
-          git push --force-with-lease origin sync/upstream
+          if ! git push --force-with-lease origin feat/venix-hooks > check.log 2>&1; then
+            echo "status=push-failed" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "status=ready" >> "$GITHUB_OUTPUT"
 
-      - name: Open or update sync PR
+      - name: Trigger release build
         if: steps.rebase.outputs.status == 'ready'
         env:
           GH_TOKEN: ${{ github.token }}
-          AHEAD: ${{ steps.rebase.outputs.ahead }}
         run: |
-          existing=$(gh pr list --head sync/upstream --base feat/venix-hooks --state open --json number --jq '.[0].number // ""')
-          body="Automated rebase of \`feat/venix-hooks\` onto latest \`sunbird-tools/sunbird\` \`main\` ($AHEAD new upstream commit(s)). Clippy (\`-D warnings\`) and unit tests passed."
-          if [ -n "$existing" ]; then
-            gh pr edit "$existing" --body "$body"
-          else
-            gh pr create \
-              --base feat/venix-hooks \
-              --head sync/upstream \
-              --title "chore: sync with upstream sunbird/main ($AHEAD commits)" \
-              --body "$body"
-          fi
+          gh workflow run venix-release.yml --ref feat/venix-hooks
 
       - name: Report conflict or check failure
-        if: steps.rebase.outputs.status == 'conflict' || steps.rebase.outputs.status == 'check-failed'
+        if: steps.rebase.outputs.status == 'conflict' || steps.rebase.outputs.status == 'check-failed' || steps.rebase.outputs.status == 'push-failed'
         env:
           GH_TOKEN: ${{ github.token }}
           STATUS: ${{ steps.rebase.outputs.status }}
